@@ -172,14 +172,14 @@ function isRelativeTimeText(text) {
   if (!text) return false;
   const clean = text.toLowerCase();
   const indicators = [
-    'ago', 'trÆ°á»›c', 'å‰', '́ „', 'hour', 'min', 'day', 'week', 'month', 'year',
-    'giĂ¢y', 'phĂºt', 'giá»', 'ngĂ y', 'tuáº§n', 'thĂ¡ng', 'nÄƒm',
-    'ç§’', 'åˆ†', 'æ™‚', 'æ—¥', 'é€±', 'æœˆ', 'å¹´',
-    '́´ˆ', 'ë¶„', '́‹œ', '́¼', '́£¼', 'ë‹¬', 'í•´',
+    'ago', 'trước', '前', '전', 'hour', 'min', 'day', 'week', 'month', 'year',
+    'giây', 'phút', 'giờ', 'ngày', 'tuần', 'tháng', 'năm',
+    '秒', '分', '時', '時間', '日', '週', '月', '年',
+    '초', '분', '시', '시간', '일', '주', '달', '해',
     'seconds', 'minutes', 'hours', 'days', 'weeks', 'months', 'years',
-    'new', 'má»›i', 'vá»«a xong', 'just now', 'æ–°ç€', 'æ–°ă—', 'ăƒ©ă‚¤ăƒ–', 'ç”Ÿæ”¾é€', 'é…ä¿¡ä¸­', 'å…¬é–‹ä¸­',
-    'ăƒ—ăƒ¬ăƒŸă‚¢', 'è¦–è´ä¸­', '́ƒˆë¡œ́´', '́ƒˆ ë™́˜́ƒ', 'ë°©ê¸ˆ', '́µœ́‹ ', '́‹¤́‹œê°„', 'ë¼́´ë¸Œ', '́µœ́´ˆ ê³µê°œ',
-    'live', 'trá»±c tiáº¿p', 'Ä‘ang phĂ¡t', 'premiering', 'cĂ´ng chiáº¿u', 'watching', 'Ä‘ang xem'
+    'new', 'mới', 'vừa xong', 'just now', '新着', '新し', 'ライブ', '生放送', '配信中', '公開中',
+    'プレミア', '視聴中', '새로운', '새 동영상', '방금', '최신', '실시간', '라이브', '최초 공개',
+    'live', 'trực tiếp', 'đang phát', 'premiering', 'công chiếu', 'watching', 'đang xem'
   ];
   return indicators.some(ind => clean.includes(ind));
 }
@@ -188,39 +188,39 @@ function parseRelativeTime(text) {
   if (!text) return 0;
   const cleanText = text.replace(/\u00a0/g, ' ').trim().toLowerCase();
 
-  // LIVE / premiering-now with a viewer count: "1,234 watching", "1.2\ucc9c\uba85 \uc2dc\uccad \uc911",
-  // "3.4K \u0111ang xem" \u2014 digits are a VIEWER COUNT, not an age. Without this the
+  // LIVE / premiering-now with a viewer count: "1,234 watching", "1.2천명 시청 중",
+  // "3.4K đang xem" — digits are a VIEWER COUNT, not an age. Without this the
   // digit branch below returns 0 (no time unit matches) and a premiere that just
   // went live is never re-detected until it ends.
   if (/\d/.test(cleanText)) {
-    const liveMarkers = ['watching', '\uc2dc\uccad \uc911', '\u0111ang xem', 'tr\u1ef1c ti\u1ebfp', '\u0111ang ph\u00e1t', 'live now', '\u914d\u4fe1\u4e2d', '\u8996\u8074\u4e2d', '\u30e9\u30a4\u30d6', '\ub77c\uc774\ube0c', '\uc2e4\uc2dc\uac04', '\uc0dd\ubc29\uc1a1', 'viewers', 'en directo'];
-    const hasPast = ['ago', 'tr\u01b0\u1edbc', '\u524d', '\uc804'].some(m => cleanText.includes(m));
+    const liveMarkers = ['watching', '시청 중', 'đang xem', 'trực tiếp', 'đang phát', 'live now', '配信中', '視聴中', 'ライブ', '라이브', '실시간', '생방송', 'viewers', 'en directo'];
+    const hasPast = ['ago', 'trước', '前', '전'].some(m => cleanText.includes(m));
     if (!hasPast && liveMarkers.some(m => cleanText.includes(m))) {
       return Date.now();
     }
   }
 
-  // UPCOMING premieres/scheduled streams: "Premieres in 5 minutes", "5\ubd84 \ud6c4 \ucd5c\ucd08 \uacf5\uac1c",
-  // "C\u00f4ng chi\u1ebfu sau 5 ph\u00fat", "7/13 21:00 \u306b\u30d7\u30ec\u30df\u30a2\u516c\u958b" \u2014 future times must NOT be
+  // UPCOMING premieres/scheduled streams: "Premieres in 5 minutes", "5분 후 최초 공개",
+  // "Công chiếu sau 5 phút", "7/13 21:00 にプレミア公開" — future times must NOT be
   // parsed as "X ago" (the digit branch below would return now-5min and the video
   // would pass the age filter, then loop on yt-dlp "Premieres in..." failures).
-  // Return 0 = unknown publish time \u2192 Rust age filter skips it until it goes live.
-  // Past forms ("Premiered 3 hours ago", "\u0110\u00e3 c\u00f4ng chi\u1ebfu 3 gi\u1edd tr\u01b0\u1edbc", "3\uc2dc\uac04 \uc804\uc5d0
-  // \ucd5c\ucd08 \uacf5\uac1c") contain a past marker and fall through to normal parsing.
+  // Return 0 = unknown publish time → Rust age filter skips it until it goes live.
+  // Past forms ("Premiered 3 hours ago", "Đã công chiếu 3 giờ trước", "3시간 전에
+  // 최초 공개") contain a past marker and fall through to normal parsing.
   if (/\d/.test(cleanText)) {
-    const hasPastMarker = ['ago', 'tr\u01b0\u1edbc', '\u524d', '\uc804'].some(m => cleanText.includes(m));
-    const upcomingMarkers = ['premiere', 'scheduled', '\ucd5c\ucd08 \uacf5\uac1c', '\uacf5\uac1c \uc608\uc815', '\u30d7\u30ec\u30df\u30a2\u516c\u958b', '\u516c\u958b\u4e88\u5b9a', 'c\u00f4ng chi\u1ebfu', 'estreno', 'premi\u00e8re'];
+    const hasPastMarker = ['ago', 'trước', '前', '전'].some(m => cleanText.includes(m));
+    const upcomingMarkers = ['premiere', 'scheduled', '최초 공개', '공개 예정', 'プレミア公開', '公開予定', 'công chiếu', 'estreno', 'première'];
     if (!hasPastMarker && upcomingMarkers.some(m => cleanText.includes(m))) {
       return 0;
     }
   }
 
   // Split by common delimiters to isolate the relative time part
-  const parts = cleanText.split(/[\u2022\u00b7\u2023\u2043|â€¢Â·-]/);
+  const parts = cleanText.split(/[\u2022\u00b7\u2023\u2043|•·-]/);
   let timePart = cleanText;
   
   // Look for the part that contains relative time indicators
-  const indicators = ['ago', 'trÆ°á»›c', 'å‰', '́ „', 'hour', 'min', 'day', 'week', 'month', 'year', 'giĂ¢y', 'phĂºt', 'giá»', 'ngĂ y', 'tuáº§n', 'thĂ¡ng', 'nÄƒm', 'ç§’', 'åˆ†', 'æ™‚', 'æ—¥', 'é€±', 'æœˆ', 'å¹´', '́´ˆ', 'ë¶„', '́‹œ', '́¼', '́£¼', 'ë‹¬', 'í•´'];
+  const indicators = ['ago', 'trước', '前', '전', 'hour', 'min', 'day', 'week', 'month', 'year', 'giây', 'phút', 'giờ', 'ngày', 'tuần', 'tháng', 'năm', '秒', '分', '時', '時間', '日', '週', '月', '年', '초', '분', '시', '시간', '일', '주', '달', '해'];
   for (const part of parts) {
     const trimmedPart = part.trim();
     if (indicators.some(ind => trimmedPart.includes(ind))) {
@@ -229,39 +229,39 @@ function parseRelativeTime(text) {
     }
   }
   
-  // Handle "New", "Má»›i", "Live", "Trá»±c tiáº¿p", "Äang phĂ¡t trá»±c tiáº¿p", etc., if no numeric digit is present
+  // Handle "New", "Mới", "Live", "Trực tiếp", "Đang phát trực tiếp", etc., if no numeric digit is present
   if (!/\d/.test(timePart)) {
     if (
       timePart.includes('new') || 
-      timePart.includes('má»›i') || 
-      timePart.includes('vá»«a xong') ||
+      timePart.includes('mới') || 
+      timePart.includes('vừa xong') ||
       timePart.includes('just now') ||
       // Japanese
-      timePart.includes('æ–°ç€') ||
-      timePart.includes('æ–°ă—') ||
-      timePart.includes('ăƒ©ă‚¤ăƒ–') ||
-      timePart.includes('ç”Ÿæ”¾é€') ||
-      timePart.includes('é…ä¿¡ä¸­') ||
-      timePart.includes('å…¬é–‹ä¸­') ||
-      timePart.includes('ăƒ—ăƒ¬ăƒŸă‚¢') ||
-      timePart.includes('è¦–è´ä¸­') ||
+      timePart.includes('新着') ||
+      timePart.includes('新し') ||
+      timePart.includes('ライブ') ||
+      timePart.includes('生放送') ||
+      timePart.includes('配信中') ||
+      timePart.includes('公開中') ||
+      timePart.includes('プレミア') ||
+      timePart.includes('視聴中') ||
       // Korean
-      timePart.includes('́ƒˆë¡œ́´') ||
-      timePart.includes('́ƒˆ ë™́˜́ƒ') ||
-      timePart.includes('ë°©ê¸ˆ') ||
-      timePart.includes('́µœ́‹ ') ||
-      timePart.includes('́‹¤́‹œê°„') ||
-      timePart.includes('ë¼́´ë¸Œ') ||
-      timePart.includes('́µœ́´ˆ ê³µê°œ') ||
-      timePart.includes('́‹œ́²­ ́¤‘') ||
+      timePart.includes('새로운') ||
+      timePart.includes('새 동영상') ||
+      timePart.includes('방금') ||
+      timePart.includes('최신') ||
+      timePart.includes('실시간') ||
+      timePart.includes('라이브') ||
+      timePart.includes('최초 공개') ||
+      timePart.includes('시청 중') ||
       // Existing defaults
       timePart === 'live' || 
-      timePart.includes('trá»±c tiáº¿p') || 
-      timePart.includes('Ä‘ang phĂ¡t') || 
+      timePart.includes('trực tiếp') || 
+      timePart.includes('đang phát') || 
       timePart.includes('premiering') || 
-      timePart.includes('cĂ´ng chiáº¿u') ||
+      timePart.includes('công chiếu') ||
       timePart.includes('watching') ||
-      timePart.includes('Ä‘ang xem')
+      timePart.includes('đang xem')
     ) {
       return Date.now();
     }
@@ -273,62 +273,62 @@ function parseRelativeTime(text) {
     const unit = m[2].trim();
     const now = Date.now();
     
-    // Seconds â€” includes abbreviated "5s ago" format (YouTube sometimes uses it)
+    // Seconds — includes abbreviated "5s ago" format (YouTube sometimes uses it)
     if (
       unit.startsWith('second') || unit.startsWith('sec') || unit === 's ago' ||
-      unit.startsWith('s ') || unit.includes('giĂ¢y') || 
-      unit.includes('ç§’') || unit.includes('́´ˆ') || unit.includes('sekunde') || 
-      unit.includes('segundo') || unit.includes('ÑĐµĐºÑƒĐ½Đ´')
+      unit.startsWith('s ') || unit.includes('giây') || 
+      unit.includes('秒') || unit.includes('초') || unit.includes('sekunde') || 
+      unit.includes('segundo') || unit.includes('секунд')
     ) {
       return now - val * 1000;
     }
     // Minutes
     if (
-      unit.startsWith('minute') || unit.startsWith('min') || unit.includes('phĂºt') || 
-      unit.includes('åˆ†') || unit.includes('ë¶„') || unit.includes('minute') || 
-      unit.includes('minuto') || unit.includes('Đ¼Đ¸Đ½ÑƒÑ‚')
+      unit.startsWith('minute') || unit.startsWith('min') || unit.includes('phút') || 
+      unit.includes('分') || unit.includes('분') || unit.includes('minute') || 
+      unit.includes('minuto') || unit.includes('минут')
     ) {
       return now - val * 60 * 1000;
     }
     // Hours
     if (
-      unit.startsWith('hour') || unit.startsWith('hr') || unit.includes('giá»') || 
-      unit.includes('æ™‚é–“') || unit.includes('́‹œê°„') || unit.includes('stunde') || 
-      unit.includes('heure') || unit.includes('hora') || unit.includes('Ñ‡Đ°Ñ')
+      unit.startsWith('hour') || unit.startsWith('hr') || unit.includes('giờ') || 
+      unit.includes('時間') || unit.includes('時') || unit.includes('시간') || unit.includes('시') || unit.includes('stunde') || 
+      unit.includes('heure') || unit.includes('hora') || unit.includes('час')
     ) {
       return now - val * 3600 * 1000;
     }
     // Days
     if (
-      unit.startsWith('day') || unit.includes('ngĂ y') || unit.includes('æ—¥') || 
-      unit.includes('́¼') || unit.includes('tag') || unit.includes('jour') || 
-      unit.includes('dĂ­a') || unit.includes('Đ´Đ½Đµ') || unit.includes('ÑÑƒÑ‚Đ¾Đº')
+      unit.startsWith('day') || unit.includes('ngày') || unit.includes('日') || 
+      unit.includes('일') || unit.includes('tag') || unit.includes('jour') || 
+      unit.includes('día') || unit.includes('дне') || unit.includes('суток')
     ) {
       return now - val * 86400 * 1000;
     }
     // Weeks
     if (
-      unit.startsWith('week') || unit.startsWith('wk') || unit.includes('tuáº§n') || 
-      unit.includes('é€±') || unit.includes('́£¼') || unit.includes('woche') || 
-      unit.includes('semaine') || unit.includes('semana') || unit.includes('Đ½ĐµĐ´ĐµĐ»')
+      unit.startsWith('week') || unit.startsWith('wk') || unit.includes('tuần') || 
+      unit.includes('週') || unit.includes('주') || unit.includes('woche') || 
+      unit.includes('semaine') || unit.includes('semana') || unit.includes('недел')
     ) {
       return now - val * 604800 * 1000;
     }
     // Months
     if (
-      unit.startsWith('month') || unit.startsWith('mo') || unit.includes('thĂ¡ng') || 
-      unit.includes('æœˆ') || unit.includes('ê°œ́›”') || unit.includes('ë‹¬') || 
+      unit.startsWith('month') || unit.startsWith('mo') || unit.includes('tháng') || 
+      unit.includes('月') || unit.includes('개월') || unit.includes('달') || 
       unit.includes('monat') || unit.includes('mois') || unit.includes('mes') || 
-      unit.includes('Đ¼ĐµÑÑÑ†')
+      unit.includes('месяц')
     ) {
       return now - val * 2592000 * 1000;
     }
     // Years
     if (
-      unit.startsWith('year') || unit.startsWith('yr') || unit.includes('nÄƒm') || 
-      unit.includes('å¹´') || unit.includes('ë…„') || unit.includes('jahr') || 
-      unit.includes('an') || unit.includes('aĂ±o') || unit.includes('Đ»ĐµÑ‚') || 
-      unit.includes('Đ³Đ¾Đ´')
+      unit.startsWith('year') || unit.startsWith('yr') || unit.includes('năm') || 
+      unit.includes('年') || unit.includes('년') || unit.includes('jahr') || 
+      unit.includes('an') || unit.includes('año') || unit.includes('лет') || 
+      unit.includes('год')
     ) {
       return now - val * 31536000 * 1000;
     }
@@ -340,18 +340,21 @@ function parseRelativeTime(text) {
 
 function extractPublishedAtFromLockup(lv) {
   const metadata = lv.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel 
+                || lv.metadata?.lockupMetadataViewModel?.metadata
+                || lv.lockupMetadataViewModel?.metadata?.contentMetadataViewModel
+                || lv.metadata?.contentMetadataViewModel
                 || lv.metadata?.metadata;
   if (!metadata) return 0;
   
-  const rows = metadata.metadataRows || metadata.metadata_rows;
-  if (!rows) return 0;
+  const rows = metadata.metadataRows || metadata.metadata_rows || (metadata.metadataParts ? [metadata] : []);
+  if (!rows || rows.length === 0) return 0;
 
   let hasFallback = false;
   for (const row of rows) {
     const parts = row.metadataParts || row.metadata_parts;
     if (!parts) continue;
     for (const part of parts) {
-      const text = part.text?.content || part.text?.text || (typeof part.text === 'string' ? part.text : '');
+      const text = part.text?.content || part.text?.text || part.text?.runs?.[0]?.text || (typeof part.text === 'string' ? part.text : '');
       const parsed = parseRelativeTime(text);
       if (parsed > 1) {
         return parsed;
@@ -2345,9 +2348,8 @@ async function strategyChannelVideos(client, channelId) {
       if (lv) {
         const v = extractFromLockupView(lv);
         if (v && v.videoId) {
-          if (!v.upcoming && (!v.publishedAt || v.publishedAt <= 1)) {
-            v.publishedAt = Date.now();
-          }
+          // Do not fake publishedAt with Date.now()! Preserving true timestamp or 1/0
+          // ensures that autoDownloadMaxAgeMinutes strictly filters out older videos.
           out.push(v);
         }
         continue;
@@ -2358,7 +2360,7 @@ async function strategyChannelVideos(client, channelId) {
         if (vid) {
           const title = vr.title?.runs?.[0]?.text || vr.title?.simpleText || '';
           const publishedText = vr.publishedTimeText?.simpleText || vr.publishedTimeText?.runs?.[0]?.text || '';
-          const publishedAt = parseRelativeTime(publishedText) || Date.now();
+          const publishedAt = parseRelativeTime(publishedText) || 0;
           out.push({
             videoId: vid,
             title,

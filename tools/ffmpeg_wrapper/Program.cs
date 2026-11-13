@@ -2,6 +2,11 @@ using System;
 using System.IO;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Net;
+using System.Threading;
 
 namespace FfmpegWrapper {
     class Program {
@@ -41,6 +46,257 @@ namespace FfmpegWrapper {
             return 0;
         }
 
+        static string ResolveThumbnail(string inputVideoPath, string outputPath, string allArgs, string dataDir) {
+            string vid = null;
+            if (!string.IsNullOrEmpty(inputVideoPath)) {
+                Match m = Regex.Match(Path.GetFileName(inputVideoPath), @"([a-zA-Z0-9_-]{11})");
+                if (m.Success) vid = m.Groups[1].Value;
+            }
+            if (string.IsNullOrEmpty(vid) && !string.IsNullOrEmpty(outputPath)) {
+                Match m = Regex.Match(Path.GetFileName(outputPath), @"([a-zA-Z0-9_-]{11})");
+                if (m.Success) vid = m.Groups[1].Value;
+            }
+            if (string.IsNullOrEmpty(vid) && !string.IsNullOrEmpty(allArgs)) {
+                Match m = Regex.Match(allArgs, @"([a-zA-Z0-9_-]{11})");
+                if (m.Success) vid = m.Groups[1].Value;
+            }
+            if (string.IsNullOrEmpty(vid)) return null;
+
+            // 1. Search in HyperClip media cache and download folders
+            string[] searchRoots = new string[] {
+                Path.Combine(dataDir ?? @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data", "media"),
+                @"D:\HyperClip\HyperClip-Data\media",
+                @"D:\HyperClip\HyperClipB-Data\media",
+                @"D:\CapCutをダウンロード",
+                @"D:\CapCutで編集しました"
+            };
+            foreach (string mr in searchRoots) {
+                if (Directory.Exists(mr)) {
+                    try {
+                        string[] files = Directory.GetFiles(mr, vid + ".*", SearchOption.AllDirectories);
+                        foreach (string f in files) {
+                            if (f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)) {
+                                Log("[CanvaHook] Found cached thumbnail: " + f);
+                                return f;
+                            }
+                        }
+                    } catch {}
+                }
+            }
+
+            // 2. Search alongside input video or output video
+            string[] dirsToCheck = new string[] {
+                !string.IsNullOrEmpty(inputVideoPath) ? Path.GetDirectoryName(inputVideoPath) : null,
+                !string.IsNullOrEmpty(outputPath) ? Path.GetDirectoryName(outputPath) : null
+            };
+            foreach (string dir in dirsToCheck) {
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) {
+                    foreach (string ext in new string[] { ".jpg", ".png", ".webp" }) {
+                        string cand = Path.Combine(dir, vid + ext);
+                        if (File.Exists(cand)) return cand;
+                    }
+                }
+            }
+
+            // 3. Online fetch from YouTube CDN
+            try {
+                string tempThumb = Path.Combine(Path.GetTempPath(), "yt_thumb_" + vid + ".jpg");
+                if (File.Exists(tempThumb) && new FileInfo(tempThumb).Length > 2000) return tempThumb;
+                using (WebClient wc = new WebClient()) {
+                    wc.Headers.Add("User-Agent", "Mozilla/5.0");
+                    try {
+                        wc.DownloadFile("https://i.ytimg.com/vi/" + vid + "/maxresdefault.jpg", tempThumb);
+                        if (File.Exists(tempThumb) && new FileInfo(tempThumb).Length > 2000) return tempThumb;
+                    } catch {
+                        wc.DownloadFile("https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg", tempThumb);
+                        if (File.Exists(tempThumb) && new FileInfo(tempThumb).Length > 2000) return tempThumb;
+                    }
+                }
+            } catch {}
+
+            return null;
+        }
+
+        static Bitmap LoadImageWithoutLock(string path) {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            try {
+                byte[] bytes = File.ReadAllBytes(path);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                using (Image img = Image.FromStream(ms)) {
+                    return new Bitmap(img);
+                }
+            } catch {
+                return null;
+            }
+        }
+
+        static string ResolveCustomBackground(string dataDir, string resolvedThumbPath) {
+            // 1. Check settings.json for canvaCustomBgEnabled and canvaCustomBgPath
+            try {
+                string setPath = Path.Combine(dataDir ?? @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data", @".hyperclip\settings.json");
+                if (File.Exists(setPath)) {
+                    string json = File.ReadAllText(setPath);
+                    Match mEn = Regex.Match(json, @"""canvaCustomBgEnabled""\s*:\s*(true|false)", RegexOptions.IgnoreCase);
+                    bool isCustomEnabled = mEn.Success && mEn.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+
+                    if (isCustomEnabled) {
+                        Match mPath = Regex.Match(json, @"""canvaCustomBgPath""\s*:\s*""([^""]+)""");
+                        if (mPath.Success && File.Exists(mPath.Groups[1].Value)) {
+                            Log("[CanvaHook] Mode 2: Found configured custom background in settings.json: " + mPath.Groups[1].Value);
+                            return mPath.Groups[1].Value;
+                        }
+                    }
+                }
+            } catch {}
+
+            // 2. Check channel-specific custom background alongside the thumbnail
+            if (!string.IsNullOrEmpty(resolvedThumbPath) && File.Exists(resolvedThumbPath)) {
+                try {
+                    string thumbDir = Path.GetDirectoryName(resolvedThumbPath);
+                    string chDir = Path.GetDirectoryName(thumbDir);
+                    if (!string.IsNullOrEmpty(chDir) && Directory.Exists(chDir)) {
+                        foreach (string ext in new string[] { ".jpg", ".png", ".jpeg", ".webp" }) {
+                            string cand = Path.Combine(chDir, "custom_bg" + ext);
+                            if (File.Exists(cand)) {
+                                Log("[CanvaHook] Mode 2: Found channel custom background: " + cand);
+                                return cand;
+                            }
+                        }
+                    }
+                } catch {}
+            }
+
+            // 3. Check global custom background file (custom_bg.jpg / png)
+            string[] candDirs = new string[] {
+                dataDir ?? @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data",
+                @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538",
+                AppDomain.CurrentDomain.BaseDirectory
+            };
+            foreach (string cd in candDirs) {
+                if (!string.IsNullOrEmpty(cd) && Directory.Exists(cd)) {
+                    foreach (string ext in new string[] { ".jpg", ".png", ".jpeg", ".webp" }) {
+                        string cand = Path.Combine(cd, "custom_bg" + ext);
+                        if (File.Exists(cand)) {
+                            Log("[CanvaHook] Mode 2: Found global custom background file: " + cand);
+                            return cand;
+                        }
+                    }
+                }
+            }
+
+            // If none found / not enabled -> Mode 1 (default to YouTube thumbnail)
+            return null;
+        }
+
+        static void EnsureCanvaHookBackground(string bgPath, string thumbPath, string customBgPath, string renderRes) {
+            if (string.IsNullOrEmpty(bgPath) || !File.Exists(bgPath)) return;
+            string marker = bgPath + ".canva_v2";
+            if (File.Exists(marker)) return;
+
+            string mutexName = "Global\\CanvaHook_" + Regex.Replace(Path.GetFileName(bgPath), @"[^a-zA-Z0-9_]", "_");
+            bool acquired = false;
+            Mutex mutex = null;
+            try {
+                mutex = new Mutex(false, mutexName);
+                acquired = mutex.WaitOne(8000, false);
+            } catch {}
+
+            try {
+                if (File.Exists(marker)) return;
+
+                int cw = (renderRes == "720p") ? 720 : 1080;
+                int ch = (renderRes == "720p") ? 1280 : 1920;
+                int hookW = (renderRes == "720p") ? 648 : 972;
+                int hookH = (renderRes == "720p") ? 365 : 548;
+                int hookX = (renderRes == "720p") ? 36 : 54;
+                int hookY = (renderRes == "720p") ? 72 : 108;
+
+                // Load YouTube Thumbnail (for Top Hook, and for bg if Mode 1)
+                Bitmap thumb = (!string.IsNullOrEmpty(thumbPath)) ? LoadImageWithoutLock(thumbPath) : null;
+
+                // Determine background source image:
+                // Mode 2: User custom background (if present)
+                // Mode 1: YouTube video thumbnail (default)
+                Bitmap bgSource = null;
+                bool isCustomBg = false;
+                if (!string.IsNullOrEmpty(customBgPath) && File.Exists(customBgPath)) {
+                    bgSource = LoadImageWithoutLock(customBgPath);
+                    if (bgSource != null) isCustomBg = true;
+                }
+                if (bgSource == null) {
+                    bgSource = thumb;
+                }
+
+                using (Bitmap finalBmp = new Bitmap(cw, ch, PixelFormat.Format32bppArgb))
+                using (Graphics g = Graphics.FromImage(finalBmp)) {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+
+                    // 1. Smart-Scale (Aspect-Fill / Center-Crop Cover) - Sharp Background, NO BLUR
+                    if (bgSource != null) {
+                        double scaleX = (double)cw / bgSource.Width;
+                        double scaleY = (double)ch / bgSource.Height;
+                        double scale = Math.Max(scaleX, scaleY);
+
+                        int renderW = (int)Math.Ceiling(bgSource.Width * scale);
+                        int renderH = (int)Math.Ceiling(bgSource.Height * scale);
+                        int renderX = (int)Math.Floor((cw - renderW) / 2.0);
+                        int renderY = (int)Math.Floor((ch - renderH) / 2.0);
+
+                        g.DrawImage(bgSource, new Rectangle(renderX, renderY, renderW, renderH));
+                    }
+
+                    // 2. Draw Sharp Hook Thumbnail at Top (Always YouTube thumbnail!)
+                    if (thumb != null) {
+                        double thumbRatio = (double)thumb.Width / thumb.Height;
+                        if (Math.Abs(thumbRatio - 4.0 / 3.0) < 0.08) {
+                            // YouTube 4:3 letterboxed thumbnail (hqdefault.jpg): crop black bars to clean 16:9
+                            int cropH = (int)Math.Round(thumb.Width * 9.0 / 16.0);
+                            int cropY = Math.Max(0, (thumb.Height - cropH) / 2);
+                            Rectangle srcRect = new Rectangle(0, cropY, thumb.Width, Math.Min(cropH, thumb.Height - cropY));
+                            g.DrawImage(thumb, new Rectangle(hookX, hookY, hookW, hookH), srcRect, GraphicsUnit.Pixel);
+                        } else {
+                            g.DrawImage(thumb, new Rectangle(hookX, hookY, hookW, hookH));
+                        }
+                    }
+
+                    // Save atomically to avoid file lock contention
+                    string tmpSave = bgPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    finalBmp.Save(tmpSave, ImageFormat.Png);
+                    for (int retry = 0; retry < 5; retry++) {
+                        try {
+                            File.Copy(tmpSave, bgPath, true);
+                            break;
+                        } catch {
+                            Thread.Sleep(100);
+                        }
+                    }
+                    try { File.Delete(tmpSave); } catch {}
+                }
+
+                if (bgSource != null && bgSource != thumb) {
+                    bgSource.Dispose();
+                }
+                if (thumb != null) {
+                    thumb.Dispose();
+                }
+
+                File.WriteAllText(marker, DateTime.Now.ToString());
+                string modeDesc = isCustomBg ? ("Mode 2 (Smart-Scaled Custom BG: " + customBgPath + ")") : "Mode 1 (Default YouTube Thumbnail BG)";
+                Log("[CanvaHook] Successfully updated composite background to 9:16 layout using " + modeDesc + ": " + bgPath);
+            } catch (Exception ex) {
+                Log("[CanvaHook] Failed to generate composite background: " + ex.Message);
+            } finally {
+                if (acquired && mutex != null) {
+                    try { mutex.ReleaseMutex(); } catch {}
+                }
+                if (mutex != null) {
+                    try { mutex.Close(); } catch {}
+                }
+            }
+        }
+
         static int Main(string[] args) {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string realFfmpeg = Path.Combine(exeDir, "ffmpeg_real.exe");
@@ -54,19 +310,17 @@ namespace FfmpegWrapper {
             // 1. Read settings to get part durations and quality
             double trimLimit = 10.0;
             double p1 = 3.0;
-            double p2 = 3.5;
-            double p3 = 3.5;
             bool autoSplitEnabled = true;
             int p1Sec = 180;
             int p2Sec = 210;
             int p3Sec = 210;
             string renderRes = "1080p";
+            string dataDir = Environment.GetEnvironmentVariable("HYPERCLIP_DATA_DIR");
+            if (string.IsNullOrEmpty(dataDir)) {
+                dataDir = @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data";
+            }
 
             try {
-                string dataDir = Environment.GetEnvironmentVariable("HYPERCLIP_DATA_DIR");
-                if (string.IsNullOrEmpty(dataDir)) {
-                    dataDir = @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data";
-                }
                 string setPath = Path.Combine(dataDir, @".hyperclip\settings.json");
                 if (File.Exists(setPath)) {
                     string json = File.ReadAllText(setPath);
@@ -142,27 +396,29 @@ namespace FfmpegWrapper {
                 }
             } catch { }
 
-            // 2. Identify target part from arguments
+            // 2. Identify target part and streams from arguments
             int partNum = 0;
             string inputPath = null;
             string outputPath = null;
+            string bgPath = null;
 
             for (int i = 0; i < args.Length; i++) {
                 if (args[i] == "-i" && i + 1 < args.Length) {
                     string cand = args[i + 1];
                     string ext = Path.GetExtension(cand).ToLowerInvariant();
-                    if (ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".mov" || ext == ".ts" || cand.Contains("_part")) {
+                    if (cand.EndsWith("composite_bg.png", StringComparison.OrdinalIgnoreCase)) {
+                        bgPath = cand;
+                    } else if (ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".mov" || ext == ".ts" || cand.Contains("_part")) {
                         inputPath = cand;
-                        break;
+                    } else if (string.IsNullOrEmpty(inputPath)) {
+                        inputPath = cand;
                     }
-                    if (string.IsNullOrEmpty(inputPath)) inputPath = cand;
                 }
             }
             if (args.Length > 0 && !args[args.Length - 1].StartsWith("-")) {
                 outputPath = args[args.Length - 1];
             }
 
-            // CRITICAL: NEVER modify internal chunk renders, temp renders, or composite frames!
             string allArgs = string.Join(" ", args);
             bool isChunk = allArgs.Contains("_chunk") || allArgs.Contains("_c0_") || allArgs.Contains("_c1_");
             bool isOutputTemp = !string.IsNullOrEmpty(outputPath) && (outputPath.Contains(@"\temp\") || outputPath.Contains("/temp/"));
@@ -214,18 +470,16 @@ namespace FfmpegWrapper {
                 if (mPart.Success) {
                     int.TryParse(mPart.Groups[1].Value, out partNum);
                 } else {
-                    // Try looking in allArgs (e.g. temp workspace background ws-...-part2_composite_bg.png)
                     mPart = Regex.Match(allArgs, @"(?:[_-]part|PART\s*)(\d+)", RegexOptions.IgnoreCase);
                     if (mPart.Success) {
                         int.TryParse(mPart.Groups[1].Value, out partNum);
                     } else if (autoSplitEnabled && outputPath != null && outputPath.EndsWith(".trim.tmp", StringComparison.OrdinalIgnoreCase)) {
-                        // Rust's maybe_trim_file trimming master video into Part 1 source
                         partNum = 1;
                     }
                 }
             }
 
-            // Read sidecar metadata if available for exact sync with downloader plan
+            // Read sidecar metadata if available
             try {
                 string[] checkPaths = new string[] { inputPath, outputPath };
                 foreach (string cp in checkPaths) {
@@ -273,20 +527,46 @@ namespace FfmpegWrapper {
 
             int targetT = durSec;
             if (partNum == 1) {
-                // Part 1: Tuân thủ tuyệt đối p1Sec (3 phút). Nếu video nguồn ngắn hơn thì lấy hết video nguồn.
                 targetT = (actDur > 0.5 && actDur < p1Sec) ? (int)Math.Floor(actDur) : p1Sec;
             } else if (partNum >= 2) {
-                // Part 2 & Part 3: Video nguồn là file slice đã chia đều. Lấy trọn vẹn 100% actDur của file slice!
-                if (actDur > 0.5) {
-                    targetT = (int)Math.Round(actDur);
-                } else {
-                    targetT = durSec;
+                if (actDur > 0.5) targetT = (int)Math.Round(actDur);
+                else targetT = durSec;
+            }
+
+            // 3. Inject Canva Hook background if composite_bg.png is present
+            if (!string.IsNullOrEmpty(bgPath) && File.Exists(bgPath)) {
+                string resolvedThumb = ResolveThumbnail(inputPath, outputPath, allArgs, dataDir);
+                string resolvedCustomBg = ResolveCustomBackground(dataDir, resolvedThumb);
+                EnsureCanvaHookBackground(bgPath, resolvedThumb, resolvedCustomBg, renderRes);
+            }
+
+            // 4. Transform arguments
+            string[] modifiedArgs = (string[])args.Clone();
+
+            // 4a. Canva Hook Filtergraph Transformation (Applies to both chunks and full renders!)
+            for (int i = 0; i < modifiedArgs.Length; i++) {
+                if (modifiedArgs[i] == "-filter_complex" && i + 1 < modifiedArgs.Length) {
+                    string fc = modifiedArgs[i + 1];
+                    if (fc.Contains("overlay") && (fc.Contains("composite_bg") || !string.IsNullOrEmpty(bgPath))) {
+                        string canvaFc = fc;
+                        if (renderRes == "720p") {
+                            canvaFc = canvaFc.Replace("scale=720:720", "scale=720:405");
+                            canvaFc = canvaFc.Replace("scale=1080:1080", "scale=720:405");
+                            canvaFc = Regex.Replace(canvaFc, @"(overlay(?:_cuda)?=x=0:y=)(?:620|414)", "${1}437");
+                        } else {
+                            canvaFc = canvaFc.Replace("scale=720:720", "scale=1080:608");
+                            canvaFc = canvaFc.Replace("scale=1080:1080", "scale=1080:608");
+                            canvaFc = Regex.Replace(canvaFc, @"(overlay(?:_cuda)?=x=0:y=)(?:620|414)", "${1}656");
+                        }
+                        if (canvaFc != fc) {
+                            Log("[CanvaHook] Transformed filter_complex to 16:9 widescreen layout (overlay Y=656/437)");
+                            modifiedArgs[i + 1] = canvaFc;
+                        }
+                    }
                 }
             }
 
-            // 3. Transform arguments if autoSplitEnabled and valid partNum
-            string[] modifiedArgs = (string[])args.Clone();
-
+            // 4b. Auto-split duration adjustments for final renders
             if (!isChunkOrTemp && autoSplitEnabled && partNum > 0 && targetT > 0) {
                 bool isTrim = false;
                 bool isRender = false;
@@ -297,7 +577,6 @@ namespace FfmpegWrapper {
                 }
 
                 if (isTrim) {
-                    // Type A: maybe_trim_file call (-y -i ... -t 60 -c copy ...)
                     for (int i = 0; i < modifiedArgs.Length; i++) {
                         if (modifiedArgs[i] == "-t" && i + 1 < modifiedArgs.Length) {
                             Log(string.Format("Adjusting maybe_trim_file for Part {0}: -t {1} -> -t {2}", partNum, modifiedArgs[i + 1], targetT));
@@ -306,20 +585,11 @@ namespace FfmpegWrapper {
                         }
                     }
                 } else if (isRender) {
-                    // Type B: Full render call (with -filter_complex and -t)
                     for (int i = 0; i < modifiedArgs.Length; i++) {
                         if (modifiedArgs[i] == "-filter_complex" && i + 1 < modifiedArgs.Length) {
                             string fc = modifiedArgs[i + 1];
                             string newFc = Regex.Replace(fc, @"trim=(?:start=[0-9\.]+:)?duration=([0-9\.]+)", "trim=start=0:duration=" + targetT);
                             newFc = Regex.Replace(newFc, @"atrim=(?:start=[0-9\.]+:)?duration=([0-9\.]+)", "atrim=start=0:duration=" + targetT);
-                            // Ensure 1080p resolution if user configured 1080p
-                            if (renderRes == "1080p" && newFc.Contains("scale=720:720")) {
-                                newFc = newFc.Replace("scale=720:720", "scale=1080:1080");
-                                Log("Upgrading render resolution to 1080p (scale=1080:1080)");
-                            } else if (renderRes == "720p" && newFc.Contains("scale=1080:1080")) {
-                                newFc = newFc.Replace("scale=1080:1080", "scale=720:720");
-                                Log("Setting render resolution to 720p (scale=720:720)");
-                            }
                             if (newFc != fc) {
                                 Log(string.Format("Adjusting filter_complex for Part {0}: duration -> {1}", partNum, targetT));
                                 modifiedArgs[i + 1] = newFc;
@@ -329,23 +599,10 @@ namespace FfmpegWrapper {
                             modifiedArgs[i + 1] = targetT.ToString() + ".00";
                         }
                     }
-
-                    // Tối ưu hóa bitrate theo chuẩn AdsPow cho 720p render siêu tốc
-                    if (renderRes == "720p") {
-                        for (int m = 0; m < modifiedArgs.Length; m++) {
-                            if (modifiedArgs[m] == "-maxrate" && m + 1 < modifiedArgs.Length) {
-                                modifiedArgs[m + 1] = "600k";
-                            }
-                            if (modifiedArgs[m] == "-bufsize" && m + 1 < modifiedArgs.Length) {
-                                modifiedArgs[m + 1] = "1200k";
-                            }
-                        }
-                    }
                 }
             }
 
-            // 3b. Chuẩn tối ưu hóa bitrate & codec siêu tốc nhánh AdsPow (Commit 06ccf8b & 70e1244):
-            // Nén gọn video 3-5 phút xuống ~10-12MB để TikTok upload & transcode trong 2.5s
+            // 4c. Bitrate & codec optimization
             for (int m = 0; m < modifiedArgs.Length; m++) {
                 if (modifiedArgs[m] == "-b:a" && m + 1 < modifiedArgs.Length) {
                     modifiedArgs[m + 1] = "48k";
@@ -364,7 +621,7 @@ namespace FfmpegWrapper {
                 }
             }
 
-            // 4. Run real FFmpeg
+            // 5. Run real FFmpeg
             if (!File.Exists(realFfmpeg)) {
                 Console.Error.WriteLine("[ffmpeg_wrapper] ffmpeg_real.exe not found: " + realFfmpeg);
                 return 1;

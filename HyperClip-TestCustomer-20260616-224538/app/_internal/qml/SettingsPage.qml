@@ -1,4 +1,4 @@
-﻿// src/ui/qml/SettingsPage.qml
+// src/ui/qml/SettingsPage.qml
 // Consolidated settings page showing all panels in a single scrollable view.
 import QtQuick
 import QtQuick.Layouts
@@ -139,6 +139,9 @@ Rectangle {
                 visible: page.cfgLane === "short"
                 Layout.fillWidth: true
             }
+
+            // Tùy chọn Nền Canva làm mờ (Kiểu 1: Mặc định YouTube Thumbnail, Kiểu 2: Tự chọn ảnh)
+            CanvaBackgroundCard { Layout.fillWidth: true }
 
             StorageCard { Layout.fillWidth: true }
 

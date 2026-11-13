@@ -89,6 +89,25 @@ Rectangle {
         })
     }
 
+    function forceResetQuota() {
+        Qt.callLater(function() {
+            if (typeof backend !== "undefined" && backend) {
+                const resp = backend.send_command("quota:forceReset", {})
+                if (typeof toastService !== "undefined" && toastService) {
+                    if (resp && resp.ok !== false) {
+                        toastService.show("Đã đặt lại Quota", "Đã làm mới sổ hạn mức hôm nay và mở khóa các project", "success")
+                    } else {
+                        toastService.show("Thông báo", (resp && (resp.error || resp.result)) || "Đã gửi lệnh đặt lại", "info")
+                    }
+                }
+            }
+            if (quota) {
+                quota.refresh_from_backend(backend)
+                quota.reload_projects(backend)
+            }
+        })
+    }
+
     ConfirmationDialog {
         id: confirmRemove
         anchors.centerIn: Overlay.overlay
@@ -107,7 +126,7 @@ Rectangle {
 
             Icon { name: "settings"; size: 14; color: Theme.accent; Layout.alignment: Qt.AlignVCenter }
             Label {
-                text: "LÕI QUÉT — GOOGLE CLOUD"
+                text: "LÕI QUÉT — YOUTUBE DATA API v3 (GCP)"
                 color: Theme.accent
                 font.pixelSize: 13
                 font.bold: true
@@ -129,7 +148,7 @@ Rectangle {
                     anchors.centerIn: parent
                     text: {
                         if (!quota || quota.projectCount === 0) return "CHƯA CÓ PROJECT"
-                        if (quota.exhausted) return "HẾT QUOTA"
+                        if (quota.exhausted) return "HẾT QUOTA API · 0-QUOTA DỰ PHÒNG HOẠT ĐỘNG"
                         if (quota.throttled) return "ĐANG GIÃN NHỊP"
                         return "API — BÌNH THƯỜNG"
                     }
@@ -155,6 +174,20 @@ Rectangle {
                 ToolTip.visible: hovered
                 ToolTip.delay: 400
                 onClicked: if (quota) quota.reload_projects(backend)
+            }
+            IconButton {
+                iconName: "refresh"
+                label: "Reset Quota"
+                iconSize: 11
+                Layout.preferredHeight: 24
+                colorIdle: Theme.accent + "20"
+                colorHover: Theme.accent + "40"
+                border.color: Theme.accent
+                iconColorIdle: Theme.accent
+                ToolTip.text: "Làm mới và đồng bộ lại sổ Quota từ đầu ngày (forceReset)"
+                ToolTip.visible: hovered
+                ToolTip.delay: 400
+                onClicked: root.forceResetQuota()
             }
         }
 
@@ -300,6 +333,57 @@ Rectangle {
             text: "Nhịp đang bị giãn để ngân sách đủ tới lúc reset. Muốn quét nhanh hơn: thêm project, hoặc đặt chính sách \"n video/ngày\" cho các kênh ít đăng."
             color: "#FFD93D"
             font.pixelSize: 11
+        }
+
+        // Banner thông báo rõ ràng khi HẾT QUOTA API
+        Rectangle {
+            Layout.fillWidth: true
+            visible: quota && quota.exhausted
+            radius: Theme.radiusMd
+            color: "#FF980018"
+            border.color: "#FF9800"
+            border.width: 1
+            implicitHeight: exhaustCol.implicitHeight + 16
+
+            ColumnLayout {
+                id: exhaustCol
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 4
+
+                RowLayout {
+                    spacing: 6
+                    Icon { name: "info"; size: 13; color: "#FF9800" }
+                    Label {
+                        text: "HẾT QUOTA API HÔM NAY — HỆ THỐNG ĐANG QUÉT BẰNG 0-QUOTA (FAST SCAN / CDP)"
+                        color: "#FF9800"
+                        font.pixelSize: 11
+                        font.bold: true
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: "• Hạn mức YouTube Data API v3 đã dùng hết trong ngày (hoặc đạt ngưỡng bảo vệ chống lỗi 429).\n• Hệ thống tự động chuyển sang chế độ quét dự phòng 0-Quota (Fast Scan / CDP Subscriptions Feed) để bắt video mới.\n• Quá trình TẢI VIDEO (yt-dlp) và RENDER hoàn toàn MIỄN PHÍ và tiếp tục chạy bình thường."
+                    color: Theme.text
+                    font.pixelSize: 11
+                }
+            }
+        }
+
+        // Chú thích phân biệt Quota quét API vs Tải video
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+            Icon { name: "info"; size: 12; color: Theme.textMuted }
+            Label {
+                text: "💡 Quota units chỉ tính cho việc quét dò tìm video qua Google Data API v3. Quá trình Tải video (yt-dlp) dùng 0 unit."
+                color: Theme.textMuted
+                font.pixelSize: 10
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+            }
         }
 
         // Project hỏng cấu hình phải nổi lên: chúng bị loại khỏi vòng xoay nên
