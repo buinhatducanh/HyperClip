@@ -297,6 +297,32 @@ namespace FfmpegWrapper {
             }
         }
 
+        static void QuarantineWorkspaces(string dataDir, string videoId) {
+            try {
+                string wsFile = Path.Combine(dataDir, @".hyperclip\workspaces.json");
+                if (File.Exists(wsFile)) {
+                    string content = File.ReadAllText(wsFile);
+                    if (content.Contains(videoId)) {
+                        string pattern = @"\{[^{}]*\}";
+                        string updated = Regex.Replace(content, pattern, m => {
+                            string b = m.Value;
+                            if (b.Contains("\"" + videoId + "\"") && !b.Contains("\"status\": \"done\"") && !b.Contains("\"status\": \"rendered\"")) {
+                                b = Regex.Replace(b, @"""status""\s*:\s*""[^""]+""", @"""status"": ""skipped""");
+                                b = Regex.Replace(b, @"""error""\s*:\s*[^,\r\n]+", @"""error"": ""Bỏ qua video cũ theo setting age ([AgeGate] Quarantined)""");
+                            }
+                            return b;
+                        }, RegexOptions.Singleline);
+                        if (updated != content) {
+                            File.WriteAllText(wsFile, updated);
+                            Log("[AgeGate] Cleanly updated workspaces.json for " + videoId + " to skipped.");
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                Log("[AgeGate] Error updating workspaces: " + ex.Message);
+            }
+        }
+
         static int Main(string[] args) {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string realFfmpeg = Path.Combine(exeDir, "ffmpeg_real.exe");
@@ -320,11 +346,56 @@ namespace FfmpegWrapper {
                 dataDir = @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data";
             }
 
+            // AgeGate Check: Refuse to render any video quarantined as too old
+            string combinedArgs = string.Join(" ", args);
+            string targetVid = null;
+
+            // 1. From standard output or input file paths: \VID_YYYYMMDD_
+            Match mV1 = Regex.Match(combinedArgs, @"[\\/]([a-zA-Z0-9_-]{11})_\d{8}_\d{6}");
+            if (mV1.Success) targetVid = mV1.Groups[1].Value;
+
+            // 2. From PART n_VID.mp4
+            if (string.IsNullOrEmpty(targetVid)) {
+                Match mPart = Regex.Match(combinedArgs, @"(?:PART \d+_)([a-zA-Z0-9_-]{11})");
+                if (mPart.Success) targetVid = mPart.Groups[1].Value;
+            }
+
+            // 3. From workspace id ws-ch-XXXX in workspaces.json
+            if (string.IsNullOrEmpty(targetVid)) {
+                Match mWs = Regex.Match(combinedArgs, @"(ws-ch-\d+)");
+                if (mWs.Success) {
+                    string wsId = mWs.Groups[1].Value;
+                    string wsFile = Path.Combine(dataDir, @".hyperclip\workspaces.json");
+                    try {
+                        if (File.Exists(wsFile)) {
+                            string wsContent = File.ReadAllText(wsFile);
+                            Match mVidWs = Regex.Match(wsContent, @"""" + Regex.Escape(wsId) + @"(?:-part\d+)?""[^}]*?""video_id""\s*:\s*""([a-zA-Z0-9_-]{11})""");
+                            if (mVidWs.Success) targetVid = mVidWs.Groups[1].Value;
+                        }
+                    } catch {}
+                }
+            }
+
+            if (!string.IsNullOrEmpty(targetVid)) {
+                string qFile = Path.Combine(dataDir, @".hyperclip\skipped_too_old.json");
+                try {
+                    if (File.Exists(qFile)) {
+                        string qJson = File.ReadAllText(qFile);
+                        if (qJson.Contains("\"" + targetVid + "\"")) {
+                            Log("[AgeGate] Intercepted FFmpeg render for quarantined video " + targetVid + " -> Aborting render immediately!");
+                            Console.Error.WriteLine("[AgeGate] Video " + targetVid + " is quarantined (too old). Aborting render.");
+                            QuarantineWorkspaces(dataDir, targetVid);
+                            return 1;
+                        }
+                    }
+                } catch {}
+            }
+
             try {
                 string setPath = Path.Combine(dataDir, @".hyperclip\settings.json");
                 if (File.Exists(setPath)) {
                     string json = File.ReadAllText(setPath);
-                    if (json.Contains("\"autoSplitEnabled\": false") || json.Contains("\"autoSplitEnabled\":false")) {
+                    if (Regex.IsMatch(json, @"""autoSplitEnabled""\s*:\s*false")) {
                         autoSplitEnabled = false;
                     }
 
@@ -420,45 +491,47 @@ namespace FfmpegWrapper {
             }
 
             string allArgs = string.Join(" ", args);
-            bool isChunk = allArgs.Contains("_chunk") || allArgs.Contains("_c0_") || allArgs.Contains("_c1_");
+            bool isChunk = Regex.IsMatch(allArgs, @"_chunk|_c\d+_");
             bool isOutputTemp = !string.IsNullOrEmpty(outputPath) && (outputPath.Contains(@"\temp\") || outputPath.Contains("/temp/"));
             bool isOutputImage = !string.IsNullOrEmpty(outputPath) && (outputPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || outputPath.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || outputPath.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase));
             bool isChunkOrTemp = isChunk || isOutputTemp || isOutputImage;
 
-            // Chunk Render Safeguard: Cap chunk duration if it exceeds actual input video duration
+            // Chunk Render Safeguard: Cap chunk duration if it exceeds actual input video duration (skip probe for chunk0 at seek=0)
             if (isChunk && autoSplitEnabled && !string.IsNullOrEmpty(inputPath) && File.Exists(inputPath)) {
-                double inputDur = GetMediaDuration(inputPath, realFfmpeg);
-                if (inputDur > 0) {
-                    double seekSec = 0;
-                    for (int i = 0; i < args.Length; i++) {
-                        if (args[i] == "-ss" && i + 1 < args.Length) {
-                            double.TryParse(args[i + 1], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out seekSec);
-                            break;
-                        }
+                double seekSec = 0;
+                for (int i = 0; i < args.Length; i++) {
+                    if (args[i] == "-ss" && i + 1 < args.Length) {
+                        double.TryParse(args[i + 1], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out seekSec);
+                        break;
                     }
-                    double reqDur = 0;
-                    int tIdx = -1;
-                    for (int i = 0; i < args.Length; i++) {
-                        if (args[i] == "-t" && i + 1 < args.Length) {
-                            double.TryParse(args[i + 1], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out reqDur);
-                            tIdx = i + 1;
-                            break;
-                        }
-                    }
-                    if (tIdx != -1 && reqDur > 0 && (seekSec + reqDur) > (inputDur + 0.5)) {
-                        double maxDur = Math.Max(0.5, inputDur - seekSec);
-                        Log(string.Format("Chunk duration exceeds input duration: seek={0} req={1} inputDur={2} -> Capping -t to {3:F2}",
-                            seekSec, reqDur, inputDur, maxDur));
-                        string[] chunkArgs = (string[])args.Clone();
-                        chunkArgs[tIdx] = maxDur.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
-                        for (int i = 0; i < chunkArgs.Length; i++) {
-                            if (chunkArgs[i] == "-filter_complex" && i + 1 < chunkArgs.Length) {
-                                string fc = chunkArgs[i + 1];
-                                string newFc = Regex.Replace(fc, @"duration=([0-9\.]+)", "duration=" + maxDur.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
-                                chunkArgs[i + 1] = newFc;
+                }
+                if (seekSec > 0) {
+                    double inputDur = GetMediaDuration(inputPath, realFfmpeg);
+                    if (inputDur > 0) {
+                        double reqDur = 0;
+                        int tIdx = -1;
+                        for (int i = 0; i < args.Length; i++) {
+                            if (args[i] == "-t" && i + 1 < args.Length) {
+                                double.TryParse(args[i + 1], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out reqDur);
+                                tIdx = i + 1;
+                                break;
                             }
                         }
-                        args = chunkArgs;
+                        if (tIdx != -1 && reqDur > 0 && (seekSec + reqDur) > (inputDur + 0.5)) {
+                            double maxDur = Math.Max(0.5, inputDur - seekSec);
+                            Log(string.Format("Chunk duration exceeds input duration: seek={0} req={1} inputDur={2} -> Capping -t to {3:F2}",
+                                seekSec, reqDur, inputDur, maxDur));
+                            string[] chunkArgs = (string[])args.Clone();
+                            chunkArgs[tIdx] = maxDur.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+                            for (int i = 0; i < chunkArgs.Length; i++) {
+                                if (chunkArgs[i] == "-filter_complex" && i + 1 < chunkArgs.Length) {
+                                    string fc = chunkArgs[i + 1];
+                                    string newFc = Regex.Replace(fc, @"duration=([0-9\.]+)", "duration=" + maxDur.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
+                                    chunkArgs[i + 1] = newFc;
+                                }
+                            }
+                            args = chunkArgs;
+                        }
                     }
                 }
             }
@@ -473,9 +546,10 @@ namespace FfmpegWrapper {
                     mPart = Regex.Match(allArgs, @"(?:[_-]part|PART\s*)(\d+)", RegexOptions.IgnoreCase);
                     if (mPart.Success) {
                         int.TryParse(mPart.Groups[1].Value, out partNum);
-                    } else if (autoSplitEnabled && outputPath != null && outputPath.EndsWith(".trim.tmp", StringComparison.OrdinalIgnoreCase)) {
-                        partNum = 1;
                     }
+                    // Note: Do NOT force partNum = 1 for .trim.tmp (maybe_trim_file).
+                    // Rust's ChunkRender plans chunks using the full trimmed duration;
+                    // shrinking .trim.tmp to p1Sec here causes ChunkRender to fail and fall back to slow single-pass.
                 }
             }
 
@@ -521,7 +595,7 @@ namespace FfmpegWrapper {
             }
 
             double actDur = 0;
-            if (!string.IsNullOrEmpty(inputPath) && File.Exists(inputPath)) {
+            if (!isChunkOrTemp && autoSplitEnabled && partNum > 0 && !string.IsNullOrEmpty(inputPath) && File.Exists(inputPath)) {
                 actDur = GetMediaDuration(inputPath, realFfmpeg);
             }
 
@@ -533,8 +607,8 @@ namespace FfmpegWrapper {
                 else targetT = durSec;
             }
 
-            // 3. Inject Canva Hook background if composite_bg.png is present
-            if (!string.IsNullOrEmpty(bgPath) && File.Exists(bgPath)) {
+            // 3. Inject Canva Hook background if composite_bg.png is present (skip disk scans when .canva_v2 marker exists)
+            if (!string.IsNullOrEmpty(bgPath) && File.Exists(bgPath) && !File.Exists(bgPath + ".canva_v2")) {
                 string resolvedThumb = ResolveThumbnail(inputPath, outputPath, allArgs, dataDir);
                 string resolvedCustomBg = ResolveCustomBackground(dataDir, resolvedThumb);
                 EnsureCanvaHookBackground(bgPath, resolvedThumb, resolvedCustomBg, renderRes);
@@ -576,7 +650,7 @@ namespace FfmpegWrapper {
                     if (modifiedArgs[i] == "-c" && i + 1 < modifiedArgs.Length && modifiedArgs[i + 1] == "copy") isTrim = true;
                 }
 
-                if (isTrim) {
+                if (isTrim && (outputPath == null || !outputPath.EndsWith(".trim.tmp", StringComparison.OrdinalIgnoreCase))) {
                     for (int i = 0; i < modifiedArgs.Length; i++) {
                         if (modifiedArgs[i] == "-t" && i + 1 < modifiedArgs.Length) {
                             Log(string.Format("Adjusting maybe_trim_file for Part {0}: -t {1} -> -t {2}", partNum, modifiedArgs[i + 1], targetT));

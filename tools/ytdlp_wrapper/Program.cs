@@ -65,6 +65,178 @@ namespace YtDlpWrapper {
                 }
             }
 
+            // 2b. Extract target video ID and AgeGate check
+            string targetVideoId = null;
+            foreach (string arg in args) {
+                if (arg.StartsWith("-")) continue;
+                Match mV = Regex.Match(arg, @"(?:v=|youtu\.be/|/shorts/|^)([a-zA-Z0-9_-]{11})");
+                if (mV.Success) {
+                    targetVideoId = mV.Groups[1].Value;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(targetVideoId) && !string.IsNullOrEmpty(outputPath)) {
+                Match mV = Regex.Match(outputPath, @"([a-zA-Z0-9_-]{11})");
+                if (mV.Success) targetVideoId = mV.Groups[1].Value;
+            }
+
+            if (!string.IsNullOrEmpty(targetVideoId)) {
+                bool isTooOld = false;
+                string dDir = Environment.GetEnvironmentVariable("HYPERCLIP_DATA_DIR");
+                if (string.IsNullOrEmpty(dDir)) dDir = @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data";
+                string dotHyper = Path.Combine(dDir, ".hyperclip");
+
+                // 1. ALWAYS check cached skipped_too_old.json FIRST! Quarantined videos must NEVER be downloaded by any path!
+                string qFile = Path.Combine(dotHyper, "skipped_too_old.json");
+                try {
+                    if (File.Exists(qFile)) {
+                        string qJson = File.ReadAllText(qFile);
+                        if (qJson.Contains("\"" + targetVideoId + "\"")) {
+                            isTooOld = true;
+                        }
+                    }
+                } catch {}
+
+                // 2. Check workspaces.json for existing skip OR already-verified fresh timestamp
+                bool hasVerifiedFreshTs = false;
+                try {
+                    string wsFile = Path.Combine(dotHyper, "workspaces.json");
+                    if (File.Exists(wsFile)) {
+                        string wsJson = File.ReadAllText(wsFile);
+                        if (wsJson.Contains("\"" + targetVideoId + "\"")) {
+                            if (wsJson.Contains("\"skipped\"") && wsJson.Contains("quá")) {
+                                isTooOld = true;
+                            } else {
+                                // Check if workspaces.json already has a valid publicAtMs or publishedAt (> 1e12 ms)
+                                Match mPub = Regex.Match(wsJson, @"""video_id""\s*:\s*""" + Regex.Escape(targetVideoId) + @"""[^}]*?""(?:publicAtMs|publishedAt)""\s*:\s*(\d{12,15})");
+                                if (mPub.Success) {
+                                    long pubMs;
+                                    if (long.TryParse(mPub.Groups[1].Value, out pubMs) && pubMs > 1000000000000L) {
+                                        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                        double ageMin = (nowMs - pubMs) / 60000.0;
+                                        int cfgMaxAge = 500;
+                                        try {
+                                            string sFile0 = Path.Combine(dotHyper, "settings.json");
+                                            if (File.Exists(sFile0)) {
+                                                Match mAge0 = Regex.Match(File.ReadAllText(sFile0), @"""autoDownloadMaxAgeMinutes""\s*:\s*(\d+)");
+                                                if (mAge0.Success) int.TryParse(mAge0.Groups[1].Value, out cfgMaxAge);
+                                            }
+                                        } catch {}
+                                        if (ageMin > cfgMaxAge) {
+                                            isTooOld = true;
+                                            Log(string.Format("[AgeGate] Video {0} cached age {1:F1}m > {2}m in workspaces.json -> Aborting without live probe!", targetVideoId, ageMin, cfgMaxAge));
+                                        } else {
+                                            hasVerifiedFreshTs = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch {}
+
+                // SplitChain later parts (Part 2, Part 3, etc.) only skip live network age probing IF not already quarantined
+                bool isSplitChainLaterPart = false;
+                if (!string.IsNullOrEmpty(outputPath) && Regex.IsMatch(outputPath, @"_part[2-9]\d*\.mp4", RegexOptions.IgnoreCase)) {
+                    isSplitChainLaterPart = true;
+                }
+                foreach (string arg in args) {
+                    if (arg.Contains("--download-sections") && !arg.Contains("*00:00:00")) {
+                        isSplitChainLaterPart = true;
+                        break;
+                    }
+                }
+
+                int maxAgeMin = 500;
+                try {
+                    string sFile = Path.Combine(dotHyper, "settings.json");
+                    if (File.Exists(sFile)) {
+                        string sJson = File.ReadAllText(sFile);
+                        Match mAge = Regex.Match(sJson, @"""autoDownloadMaxAgeMinutes""\s*:\s*(\d+)");
+                        if (mAge.Success) int.TryParse(mAge.Groups[1].Value, out maxAgeMin);
+                    }
+                } catch {}
+
+                // 3. Live check actual YouTube upload_date and timestamp ONLY if not already known/verified and not a later part
+                if (!isTooOld && !hasVerifiedFreshTs && !isSplitChainLaterPart && File.Exists(realYtDlp)) {
+                    try {
+                        ProcessStartInfo psiAge = new ProcessStartInfo {
+                            FileName = realYtDlp,
+                            Arguments = string.Format("--skip-download --print \"%(upload_date)s|%(timestamp)s\" \"https://www.youtube.com/watch?v={0}\"", targetVideoId),
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            CreateNoWindow = true
+                        };
+                        using (Process pAge = Process.Start(psiAge)) {
+                            string outAge = pAge.StandardOutput.ReadToEnd();
+                            pAge.WaitForExit(4000);
+                            Match mTs = Regex.Match(outAge, @"(\d{8})\|(\d+)");
+                            if (mTs.Success) {
+                                string dateStr = mTs.Groups[1].Value;
+                                long ts = long.Parse(mTs.Groups[2].Value);
+                                long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                                double ageMinutes = (nowSec - ts) / 60.0;
+                                if (ageMinutes > maxAgeMin) {
+                                    isTooOld = true;
+                                    Log(string.Format("[AgeGate] Video {0} was uploaded on {1} (age {2:F1} mins > max {3} mins) -> Flagged as too old!", targetVideoId, dateStr, ageMinutes, maxAgeMin));
+                                }
+                            } else {
+                                Match mDateOnly = Regex.Match(outAge, @"(\d{8})");
+                                if (mDateOnly.Success) {
+                                    string dateStr = mDateOnly.Groups[1].Value;
+                                    DateTime pubDate;
+                                    if (DateTime.TryParseExact(dateStr, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out pubDate)) {
+                                        if (pubDate.Date < DateTime.UtcNow.Date.AddDays(-1)) {
+                                            isTooOld = true;
+                                            Log(string.Format("[AgeGate] Video {0} uploaded on {1} is before yesterday -> Flagged as too old!", targetVideoId, dateStr));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception exAge) {
+                        Log(string.Format("[AgeGate] Check age exception for {0}: {1}", targetVideoId, exAge.Message));
+                    }
+                }
+
+                if (isTooOld) {
+                    Log(string.Format("[AgeGate] Intercepted yt-dlp download for quarantined video {0} -> Aborting download!", targetVideoId));
+                    Console.Error.WriteLine(string.Format("[AgeGate] Video {0} is quarantined (exceeds autoDownloadMaxAgeMinutes). Skipping download.", targetVideoId));
+
+                    // Auto quarantine and clean workspace
+                    try {
+                        if (File.Exists(qFile)) {
+                            string qJson = File.ReadAllText(qFile);
+                            if (!qJson.Contains("\"" + targetVideoId + "\"")) {
+                                qJson = qJson.TrimEnd(']', '\r', '\n', ' ') + ",\r\n  \"" + targetVideoId + "\"\r\n]";
+                                File.WriteAllText(qFile, qJson);
+                            }
+                        }
+                    } catch {}
+
+                    try {
+                        string wsFile = Path.Combine(dotHyper, "workspaces.json");
+                        if (File.Exists(wsFile)) {
+                            string wsJson = File.ReadAllText(wsFile);
+                            if (wsJson.Contains("\"" + targetVideoId + "\"")) {
+                                string pattern = @"\{[^{}]*\}";
+                                string updated = Regex.Replace(wsJson, pattern, m => {
+                                    string b = m.Value;
+                                    if (b.Contains("\"" + targetVideoId + "\"") && !b.Contains("\"status\": \"done\"") && !b.Contains("\"status\": \"rendered\"")) {
+                                        b = Regex.Replace(b, @"""status""\s*:\s*""[^""]+""", @"""status"": ""skipped""");
+                                        b = Regex.Replace(b, @"""error""\s*:\s*[^,\r\n]+", @"""error"": ""Bỏ qua video cũ theo setting age ([AgeGate] Quarantined)""");
+                                    }
+                                    return b;
+                                }, RegexOptions.Singleline);
+                                if (updated != wsJson) File.WriteAllText(wsFile, updated);
+                            }
+                        }
+                    } catch {}
+
+                    return 1;
+                }
+            }
+
             // 3. Read settings
             double trimLimit = 10.0;
             double p1 = 3.0;
@@ -407,9 +579,35 @@ namespace YtDlpWrapper {
                 }
             }
 
-            // 4b. If master video or single video download, ensure it downloads target duration (trimLimit)
+            // 4b. If master video or single video download:
+            // When autoSplitEnabled && p1Sec > 0, download ONLY Part 1 (0..p1Sec) for fastest E2E!
+            // Part 2+ will be downloaded on-demand via SplitChain's --download-sections fallback.
+            bool downloadedP1Only = false;
             if (!isPartDownload) {
-                if (trimLimit >= 900 || trimLimit <= 0) {
+                if (autoSplitEnabled && p1Sec > 0 && (trimLimit <= 0 || trimLimit >= 900 || p1Sec < (int)Math.Round(trimLimit * 60.0))) {
+                    TimeSpan tsP1 = TimeSpan.FromSeconds(p1Sec);
+                    string p1Section = string.Format("*00:00:00-{0:D2}:{1:D2}:{2:D2}",
+                        (int)tsP1.TotalHours, tsP1.Minutes, tsP1.Seconds);
+
+                    bool sectionReplaced = false;
+                    for (int i = 0; i < args.Length; i++) {
+                        if (args[i] == "--download-sections" && i + 1 < args.Length) {
+                            Log(string.Format("Fast-E2E Part 1: rewriting download section from '{0}' to '{1}'", args[i + 1], p1Section));
+                            args[i + 1] = p1Section;
+                            sectionReplaced = true;
+                            break;
+                        }
+                    }
+                    if (!sectionReplaced) {
+                        Log(string.Format("Fast-E2E Part 1: injecting download section '{0}'", p1Section));
+                        string[] newArgs = new string[args.Length + 2];
+                        Array.Copy(args, newArgs, args.Length);
+                        newArgs[args.Length] = "--download-sections";
+                        newArgs[args.Length + 1] = p1Section;
+                        args = newArgs;
+                    }
+                    downloadedP1Only = true;
+                } else if (trimLimit >= 900 || trimLimit <= 0) {
                     // Full video download: remove --download-sections so yt-dlp gets 100% of the video
                     System.Collections.Generic.List<string> cleanArgs = new System.Collections.Generic.List<string>();
                     for (int i = 0; i < args.Length; i++) {
@@ -516,8 +714,8 @@ namespace YtDlpWrapper {
             Process p = Process.Start(psi);
             p.WaitForExit();
 
-            // 6. If this was the master video download, create _master.mp4 snapshot for local part slicing
-            if (!isPartDownload && p.ExitCode == 0 && !string.IsNullOrEmpty(outputPath) && File.Exists(outputPath)) {
+            // 6. If this was a full master video download (not P1-only fast E2E), create _master.mp4 snapshot for local part slicing
+            if (!isPartDownload && !downloadedP1Only && p.ExitCode == 0 && !string.IsNullOrEmpty(outputPath) && File.Exists(outputPath)) {
                 try {
                     FileInfo fi = new FileInfo(outputPath);
                     if (fi.Length > 65536) {
@@ -533,6 +731,41 @@ namespace YtDlpWrapper {
 
                             string hMaster = Path.Combine(dir, cleanName + "_h_master.mp4");
                             try { File.Copy(outputPath, hMaster, true); } catch {}
+
+                            // Trim Part 1 outputPath to effectiveP1 (matching autoSplit setting & actual video duration) so it never overlaps Part 2
+                            if (autoSplitEnabled && p1Sec > 0 && File.Exists(ffmpegPath)) {
+                                double outDur = GetMediaDuration(outputPath, ffmpegPath);
+                                int totalTrimSecCfg = (trimLimit >= 900 || trimLimit <= 0) ? (int)Math.Round(outDur) : (int)Math.Max(60, Math.Round(trimLimit * 60.0));
+                                int effTotal = (outDur > 10.0) ? Math.Min(totalTrimSecCfg, (int)Math.Round(outDur)) : totalTrimSecCfg;
+                                int effP1 = p1Sec;
+                                if (effTotal > 0 && effTotal < totalTrimSecCfg) {
+                                    if (splitMode == "minutes" || subMode == "custom_p1" || (p1 > 0 && splitMode != "parts")) {
+                                        effP1 = Math.Min(effTotal, Math.Max(1, (int)Math.Round(p1 * 60.0)));
+                                        if (effTotal - effP1 < 30) effP1 = effTotal;
+                                    } else if (parts == 2 || subMode == "parts_2") {
+                                        effP1 = (int)Math.Ceiling(effTotal / 2.0);
+                                    } else {
+                                        effP1 = (int)Math.Ceiling(effTotal / 3.0);
+                                    }
+                                }
+                                if (effP1 > 0 && outDur > effP1 + 2.0) {
+                                    string tmpP1 = outputPath + ".p1trim.mp4";
+                                    ProcessStartInfo psiP1 = new ProcessStartInfo {
+                                        FileName = ffmpegPath,
+                                        Arguments = string.Format("-y -ss 0 -i \"{0}\" -t {1} -c copy \"{2}\"", masterSnapshot, effP1, tmpP1),
+                                        UseShellExecute = false,
+                                        CreateNoWindow = true
+                                    };
+                                    using (Process pP1 = Process.Start(psiP1)) {
+                                        pP1.WaitForExit(15000);
+                                        if (pP1.ExitCode == 0 && File.Exists(tmpP1) && new FileInfo(tmpP1).Length > 1000) {
+                                            File.Copy(tmpP1, outputPath, true);
+                                            try { File.Delete(tmpP1); } catch {}
+                                            Log(string.Format("Trimmed Part 1 output from {0:F1}s to {1}s (effTotal={2}s, matching autoSplit setting)", outDur, effP1, effTotal));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 } catch {}
