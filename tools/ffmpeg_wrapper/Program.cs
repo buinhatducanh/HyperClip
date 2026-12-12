@@ -21,8 +21,70 @@ namespace FfmpegWrapper {
             } catch {}
         }
 
+        static double ReadMp4MvhdDuration(string filePath) {
+            try {
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                    long fileLen = fs.Length;
+                    if (fileLen < 64) return 0;
+                    byte[] hdr = new byte[16];
+                    long pos = 0;
+                    while (pos + 8 <= fileLen) {
+                        fs.Seek(pos, SeekOrigin.Begin);
+                        if (fs.Read(hdr, 0, 8) < 8) break;
+                        uint size32 = (uint)((hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]);
+                        long boxSize = size32;
+                        int headerBytes = 8;
+                        if (boxSize == 1) {
+                            if (pos + 16 > fileLen || fs.Read(hdr, 8, 8) < 8) break;
+                            ulong size64 = ((ulong)hdr[8] << 56) | ((ulong)hdr[9] << 48) | ((ulong)hdr[10] << 40) | ((ulong)hdr[11] << 32)
+                                         | ((ulong)hdr[12] << 24) | ((ulong)hdr[13] << 16) | ((ulong)hdr[14] << 8) | hdr[15];
+                            boxSize = (long)size64;
+                            headerBytes = 16;
+                        } else if (boxSize == 0) {
+                            boxSize = fileLen - pos;
+                        }
+                        if (boxSize < headerBytes || pos + boxSize > fileLen) break;
+                        if (hdr[4] == 'm' && hdr[5] == 'o' && hdr[6] == 'o' && hdr[7] == 'v') {
+                            long subPos = pos + headerBytes;
+                            long moovEnd = pos + boxSize;
+                            while (subPos + 8 <= moovEnd) {
+                                fs.Seek(subPos, SeekOrigin.Begin);
+                                if (fs.Read(hdr, 0, 8) < 8) break;
+                                uint subSize = (uint)((hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]);
+                                if (subSize < 8 || subPos + subSize > moovEnd) break;
+                                if (hdr[4] == 'm' && hdr[5] == 'v' && hdr[6] == 'h' && hdr[7] == 'd') {
+                                    byte[] mvhd = new byte[32];
+                                    fs.Seek(subPos + 8, SeekOrigin.Begin);
+                                    int r = fs.Read(mvhd, 0, Math.Min(32, (int)subSize - 8));
+                                    if (r >= 20 && mvhd[0] == 0) {
+                                        uint ts = (uint)((mvhd[12] << 24) | (mvhd[13] << 16) | (mvhd[14] << 8) | mvhd[15]);
+                                        uint dur = (uint)((mvhd[16] << 24) | (mvhd[17] << 16) | (mvhd[18] << 8) | mvhd[19]);
+                                        if (ts > 0) return (double)dur / ts;
+                                    } else if (r >= 32 && mvhd[0] == 1) {
+                                        uint ts = (uint)((mvhd[20] << 24) | (mvhd[21] << 16) | (mvhd[22] << 8) | mvhd[23]);
+                                        ulong dur = ((ulong)mvhd[24] << 56) | ((ulong)mvhd[25] << 48) | ((ulong)mvhd[26] << 40) | ((ulong)mvhd[27] << 32)
+                                                  | ((ulong)mvhd[28] << 24) | ((ulong)mvhd[29] << 16) | ((ulong)mvhd[30] << 8) | mvhd[31];
+                                        if (ts > 0) return (double)dur / ts;
+                                    }
+                                    return 0;
+                                }
+                                subPos += subSize;
+                            }
+                            return 0;
+                        }
+                        pos += boxSize;
+                    }
+                }
+            } catch {}
+            return 0;
+        }
+
         static double GetMediaDuration(string filePath, string ffmpegPath) {
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return 0;
+            if (filePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) || filePath.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase) || filePath.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)) {
+                double fastDur = ReadMp4MvhdDuration(filePath);
+                if (fastDur > 0.1) return fastDur;
+            }
             try {
                 ProcessStartInfo psi = new ProcessStartInfo {
                     FileName = ffmpegPath,
@@ -62,14 +124,39 @@ namespace FfmpegWrapper {
             }
             if (string.IsNullOrEmpty(vid)) return null;
 
-            // 1. Search in HyperClip media cache and download folders
+            // 1a. Fast direct lookups first (avoid slow SearchOption.AllDirectories across large archives)
+            string effectiveDataDir = dataDir ?? @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data";
+            string channelsDir = Path.Combine(effectiveDataDir, @"media\channels");
+            if (Directory.Exists(channelsDir)) {
+                try {
+                    foreach (string chDir in Directory.GetDirectories(channelsDir)) {
+                        string thumbDir = Path.Combine(chDir, "thumbnails");
+                        if (!Directory.Exists(thumbDir)) continue;
+                        foreach (string ext in new string[] { ".jpg", ".png", ".webp" }) {
+                            string cand = Path.Combine(thumbDir, vid + ext);
+                            if (File.Exists(cand)) return cand;
+                        }
+                    }
+                } catch {}
+            }
+
+            // 1b. Search in HyperClip media cache and download folders (fast top-level check, then fallback AllDirectories)
             string[] searchRoots = new string[] {
-                Path.Combine(dataDir ?? @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\HyperClip-Data", "media"),
+                Path.Combine(effectiveDataDir, "media"),
                 @"D:\HyperClip\HyperClip-Data\media",
                 @"D:\HyperClip\HyperClipB-Data\media",
                 @"D:\CapCutをダウンロード",
                 @"D:\CapCutで編集しました"
             };
+            foreach (string mr in searchRoots) {
+                if (!Directory.Exists(mr)) continue;
+                try {
+                    foreach (string ext in new string[] { ".jpg", ".png", ".webp" }) {
+                        string directCand = Path.Combine(mr, vid + ext);
+                        if (File.Exists(directCand)) return directCand;
+                    }
+                } catch {}
+            }
             foreach (string mr in searchRoots) {
                 if (Directory.Exists(mr)) {
                     try {
@@ -140,10 +227,14 @@ namespace FfmpegWrapper {
                     bool isCustomEnabled = mEn.Success && mEn.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
 
                     if (isCustomEnabled) {
-                        Match mPath = Regex.Match(json, @"""canvaCustomBgPath""\s*:\s*""([^""]+)""");
-                        if (mPath.Success && File.Exists(mPath.Groups[1].Value)) {
-                            Log("[CanvaHook] Mode 2: Found configured custom background in settings.json: " + mPath.Groups[1].Value);
-                            return mPath.Groups[1].Value;
+                        Match mPath = Regex.Match(json, @"""canvaCustomBgPath""\s*:\s*""((?:\\.|[^""])+)""");
+                        if (mPath.Success) {
+                            string rawPath = mPath.Groups[1].Value;
+                            try { rawPath = Regex.Unescape(rawPath); } catch { rawPath = rawPath.Replace(@"\\", @"\"); }
+                            if (File.Exists(rawPath)) {
+                                Log("[CanvaHook] Mode 2: Found configured custom background in settings.json: " + rawPath);
+                                return rawPath;
+                            }
                         }
                     }
                 }
@@ -188,10 +279,14 @@ namespace FfmpegWrapper {
             return null;
         }
 
-        static void EnsureCanvaHookBackground(string bgPath, string thumbPath, string customBgPath, string renderRes) {
-            if (string.IsNullOrEmpty(bgPath) || !File.Exists(bgPath)) return;
+        static void EnsureCanvaHookBackground(string bgPath, string thumbPath, string customBgPath, string renderRes, bool allowCreate) {
+            if (string.IsNullOrEmpty(bgPath) || (!allowCreate && !File.Exists(bgPath))) return;
             string marker = bgPath + ".canva_v2";
-            if (File.Exists(marker)) return;
+            if (File.Exists(marker) && File.Exists(bgPath)) return;
+            try {
+                string bgDir = Path.GetDirectoryName(bgPath);
+                if (!string.IsNullOrEmpty(bgDir) && !Directory.Exists(bgDir)) Directory.CreateDirectory(bgDir);
+            } catch {}
 
             string mutexName = "Global\\CanvaHook_" + Regex.Replace(Path.GetFileName(bgPath), @"[^a-zA-Z0-9_]", "_");
             bool acquired = false;
@@ -323,6 +418,33 @@ namespace FfmpegWrapper {
             }
         }
 
+        static int RunProcess(string exe, string[] argList) {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = exe;
+            string fullArgs = "";
+            foreach (string a in argList) {
+                if (fullArgs.Length > 0) fullArgs += " ";
+                if (string.IsNullOrEmpty(a)) fullArgs += "\"\"";
+                else if (!a.Contains(" ") && !a.Contains("\"")) fullArgs += a;
+                else fullArgs += "\"" + a.Replace("\"", "\\\"") + "\"";
+            }
+            psi.Arguments = fullArgs;
+            psi.UseShellExecute = false;
+            Process p = Process.Start(psi);
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+
+        static bool IsProbeOnlyCall(string[] args) {
+            if (args.Length == 0 || args.Length > 4) return false;
+            foreach (string a in args) {
+                if (a == "-version" || a == "-encoders" || a == "-decoders" || a == "-hwaccels" || a == "-filters" || a == "-formats" || a == "-h" || a == "-help") {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         static int Main(string[] args) {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string realFfmpeg = Path.Combine(exeDir, "ffmpeg_real.exe");
@@ -331,6 +453,14 @@ namespace FfmpegWrapper {
             if (!File.Exists(realFfmpeg)) {
                 string origFfmpeg = Path.Combine(exeDir, "ffmpeg_orig.exe");
                 if (File.Exists(origFfmpeg)) realFfmpeg = origFfmpeg;
+            }
+
+            if (IsProbeOnlyCall(args)) {
+                if (!File.Exists(realFfmpeg)) {
+                    Console.Error.WriteLine("[ffmpeg_wrapper] ffmpeg_real.exe not found: " + realFfmpeg);
+                    return 1;
+                }
+                return RunProcess(realFfmpeg, args);
             }
 
             // 1. Read settings to get part durations and quality
@@ -376,13 +506,17 @@ namespace FfmpegWrapper {
                 }
             }
 
-            if (!string.IsNullOrEmpty(targetVid)) {
+            // AgeGate: NEVER fail an active -hwaccel video render here (returning non-zero on NVDEC causes Rust to disable GPU decode for the entire session!).
+            string combinedArgsLower = combinedArgs.ToLowerInvariant();
+            bool isPrewarmImageCmd = !combinedArgsLower.Contains("-hwaccel") &&
+                (combinedArgsLower.EndsWith(".png") || combinedArgsLower.EndsWith(".jpg") || combinedArgsLower.EndsWith(".jpeg") || combinedArgsLower.Contains("_composite_bg.png"));
+            if (isPrewarmImageCmd && !string.IsNullOrEmpty(targetVid)) {
                 string qFile = Path.Combine(dataDir, @".hyperclip\skipped_too_old.json");
                 try {
                     if (File.Exists(qFile)) {
                         string qJson = File.ReadAllText(qFile);
                         if (qJson.Contains("\"" + targetVid + "\"")) {
-                            Log("[AgeGate] Intercepted FFmpeg render for quarantined video " + targetVid + " -> Aborting render immediately!");
+                            Log("[AgeGate] Intercepted pre-warm for quarantined video " + targetVid + " -> Aborting before render!");
                             Console.Error.WriteLine("[AgeGate] Video " + targetVid + " is quarantined (too old). Aborting render.");
                             QuarantineWorkspaces(dataDir, targetVid);
                             return 1;
@@ -495,6 +629,26 @@ namespace FfmpegWrapper {
             bool isOutputTemp = !string.IsNullOrEmpty(outputPath) && (outputPath.Contains(@"\temp\") || outputPath.Contains("/temp/"));
             bool isOutputImage = !string.IsNullOrEmpty(outputPath) && (outputPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || outputPath.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || outputPath.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase));
             bool isChunkOrTemp = isChunk || isOutputTemp || isOutputImage;
+
+            // Fast intercept for composite_bg.png generation: bypass ffmpeg gblur double-work completely!
+            if (isOutputImage && !string.IsNullOrEmpty(outputPath) && outputPath.EndsWith("composite_bg.png", StringComparison.OrdinalIgnoreCase)) {
+                try {
+                    // Reuse base workspace composite_bg.png for -part2 / -part3 if already generated
+                    string baseBg = Regex.Replace(outputPath, @"-part\d+(_composite_bg\.png)$", "$1", RegexOptions.IgnoreCase);
+                    if (!string.Equals(baseBg, outputPath, StringComparison.OrdinalIgnoreCase) && File.Exists(baseBg) && File.Exists(baseBg + ".canva_v2")) {
+                        File.Copy(baseBg, outputPath, true);
+                        File.Copy(baseBg + ".canva_v2", outputPath + ".canva_v2", true);
+                        Log("[CanvaHook] Instant sibling reuse of composite background: " + outputPath);
+                        return 0;
+                    }
+                    string resolvedThumbPre = ResolveThumbnail(inputPath, outputPath, allArgs, dataDir);
+                    string resolvedCustomBgPre = ResolveCustomBackground(dataDir, resolvedThumbPre);
+                    EnsureCanvaHookBackground(outputPath, resolvedThumbPre, resolvedCustomBgPre, renderRes, true);
+                    if (File.Exists(outputPath) && File.Exists(outputPath + ".canva_v2") && new FileInfo(outputPath).Length > 1000) {
+                        return 0;
+                    }
+                } catch {}
+            }
 
             // Chunk Render Safeguard: Cap chunk duration if it exceeds actual input video duration (skip probe for chunk0 at seek=0)
             if (isChunk && autoSplitEnabled && !string.IsNullOrEmpty(inputPath) && File.Exists(inputPath)) {
@@ -611,25 +765,25 @@ namespace FfmpegWrapper {
             if (!string.IsNullOrEmpty(bgPath) && File.Exists(bgPath) && !File.Exists(bgPath + ".canva_v2")) {
                 string resolvedThumb = ResolveThumbnail(inputPath, outputPath, allArgs, dataDir);
                 string resolvedCustomBg = ResolveCustomBackground(dataDir, resolvedThumb);
-                EnsureCanvaHookBackground(bgPath, resolvedThumb, resolvedCustomBg, renderRes);
+                EnsureCanvaHookBackground(bgPath, resolvedThumb, resolvedCustomBg, renderRes, false);
             }
 
             // 4. Transform arguments
             string[] modifiedArgs = (string[])args.Clone();
 
-            // 4a. Canva Hook Filtergraph Transformation (Applies to both chunks and full renders!)
+            // 4a. Canva Hook Filtergraph Transformation (Applies to both chunks and full renders, scale or scale_cuda)
             for (int i = 0; i < modifiedArgs.Length; i++) {
                 if (modifiedArgs[i] == "-filter_complex" && i + 1 < modifiedArgs.Length) {
                     string fc = modifiedArgs[i + 1];
                     if (fc.Contains("overlay") && (fc.Contains("composite_bg") || !string.IsNullOrEmpty(bgPath))) {
                         string canvaFc = fc;
                         if (renderRes == "720p") {
-                            canvaFc = canvaFc.Replace("scale=720:720", "scale=720:405");
-                            canvaFc = canvaFc.Replace("scale=1080:1080", "scale=720:405");
+                            canvaFc = Regex.Replace(canvaFc, @"(scale(?:_cuda)?)=720:720", "${1}=720:405");
+                            canvaFc = Regex.Replace(canvaFc, @"(scale(?:_cuda)?)=1080:1080", "${1}=720:405");
                             canvaFc = Regex.Replace(canvaFc, @"(overlay(?:_cuda)?=x=0:y=)(?:620|414)", "${1}437");
                         } else {
-                            canvaFc = canvaFc.Replace("scale=720:720", "scale=1080:608");
-                            canvaFc = canvaFc.Replace("scale=1080:1080", "scale=1080:608");
+                            canvaFc = Regex.Replace(canvaFc, @"(scale(?:_cuda)?)=720:720", "${1}=1080:608");
+                            canvaFc = Regex.Replace(canvaFc, @"(scale(?:_cuda)?)=1080:1080", "${1}=1080:608");
                             canvaFc = Regex.Replace(canvaFc, @"(overlay(?:_cuda)?=x=0:y=)(?:620|414)", "${1}656");
                         }
                         if (canvaFc != fc) {
@@ -695,27 +849,71 @@ namespace FfmpegWrapper {
                 }
             }
 
-            // 5. Run real FFmpeg
+            // 4d. Pure-GPU scale_cuda upgrade (>2x faster on 1080p NVDEC -> NVENC, skips zero-copy CPU download/upload).
+            // Guarded with automatic fallback to preGpuArgs on any decoder edge-case.
+            string[] preGpuArgs = (string[])modifiedArgs.Clone();
+            bool usedPureGpuUpgrade = false;
+            try {
+                bool hasHwCuda = false;
+                bool hasHwOutFmt = false;
+                bool hasOutputT = false;
+                int fcIdx = -1;
+                for (int i = 0; i < modifiedArgs.Length; i++) {
+                    if (modifiedArgs[i] == "-hwaccel" && i + 1 < modifiedArgs.Length && modifiedArgs[i + 1] == "cuda") hasHwCuda = true;
+                    if (modifiedArgs[i] == "-hwaccel_output_format") hasHwOutFmt = true;
+                    if (modifiedArgs[i] == "-t") hasOutputT = true;
+                    if (modifiedArgs[i] == "-filter_complex" && i + 1 < modifiedArgs.Length) fcIdx = i + 1;
+                }
+                if (hasHwCuda && !hasHwOutFmt && hasOutputT && fcIdx != -1) {
+                    string fc = modifiedArgs[fcIdx];
+                    Match mChain = Regex.Match(fc, @"\[0:v\]([^\[]*?scale=(\d+):(\d+)[^\[]*?,hwupload_cuda)\[vid\]");
+                    if (mChain.Success && fc.Contains("overlay_cuda")) {
+                        string vChain = mChain.Groups[1].Value;
+                        string tw = mChain.Groups[2].Value;
+                        string th = mChain.Groups[3].Value;
+                        bool hasSpeedSetpts = Regex.IsMatch(vChain, @"setpts=[^,;]*\*PTS", RegexOptions.IgnoreCase);
+                        bool hasUnsafeFilter = Regex.IsMatch(vChain, @"\b(?:crop|transpose|hflip|vflip|eq|gblur|boxblur|unsharp|delogo|drawbox|drawtext|yadif|bwdif|lut|tmix|minterpolate)=", RegexOptions.IgnoreCase);
+                        Match mNonZeroTrim = Regex.Match(vChain, @"\btrim=(?:start=)?([0-9\.]+)");
+                        double trimStartVal = 0;
+                        bool hasNonZeroTrim = mNonZeroTrim.Success && double.TryParse(mNonZeroTrim.Groups[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out trimStartVal) && trimStartVal > 0.05;
+                        if (!hasSpeedSetpts && !hasUnsafeFilter && !hasNonZeroTrim) {
+                            string gpuFc = fc.Replace(mChain.Value, string.Format("[0:v]scale_cuda={0}:{1}:interp_algo=bilinear:format=nv12[vid]", tw, th));
+                            gpuFc = Regex.Replace(gpuFc, @"hwupload_cuda,(loop=loop=-1:size=1:start=0)", "${1},hwupload_cuda");
+                            System.Collections.Generic.List<string> gpuList = new System.Collections.Generic.List<string>();
+                            for (int i = 0; i < modifiedArgs.Length; i++) {
+                                if (i == fcIdx) {
+                                    gpuList.Add(gpuFc);
+                                } else if (modifiedArgs[i] == "-hwaccel" && i + 1 < modifiedArgs.Length && modifiedArgs[i + 1] == "cuda") {
+                                    gpuList.Add("-hwaccel");
+                                    gpuList.Add("cuda");
+                                    gpuList.Add("-hwaccel_output_format");
+                                    gpuList.Add("cuda");
+                                    i++;
+                                } else {
+                                    gpuList.Add(modifiedArgs[i]);
+                                }
+                            }
+                            modifiedArgs = gpuList.ToArray();
+                            usedPureGpuUpgrade = true;
+                            Log(string.Format("[PerfGPU] Upgraded [0:v] pipeline to pure GPU scale_cuda={0}:{1}", tw, th));
+                        }
+                    }
+                }
+            } catch {}
+
+            // 5. Run real FFmpeg (with automatic fallback to preGpuArgs if scale_cuda hits decoder incompatibility)
             if (!File.Exists(realFfmpeg)) {
                 Console.Error.WriteLine("[ffmpeg_wrapper] ffmpeg_real.exe not found: " + realFfmpeg);
                 return 1;
             }
 
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = realFfmpeg;
-            string fullArgs = "";
-            foreach (string a in modifiedArgs) {
-                if (fullArgs.Length > 0) fullArgs += " ";
-                if (string.IsNullOrEmpty(a)) fullArgs += "\"\"";
-                else if (!a.Contains(" ") && !a.Contains("\"")) fullArgs += a;
-                else fullArgs += "\"" + a.Replace("\"", "\\\"") + "\"";
+            int exitCode = RunProcess(realFfmpeg, modifiedArgs);
+            if (exitCode != 0 && usedPureGpuUpgrade) {
+                Log(string.Format("[PerfGPU] Pure GPU scale_cuda exited with {0}; retrying with CPU scale + hwupload_cuda fallback", exitCode));
+                try { if (!string.IsNullOrEmpty(outputPath) && File.Exists(outputPath)) File.Delete(outputPath); } catch {}
+                exitCode = RunProcess(realFfmpeg, preGpuArgs);
             }
-            psi.Arguments = fullArgs;
-            psi.UseShellExecute = false;
-
-            Process p = Process.Start(psi);
-            p.WaitForExit();
-            return p.ExitCode;
+            return exitCode;
         }
     }
 }

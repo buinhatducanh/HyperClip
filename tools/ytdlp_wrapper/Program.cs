@@ -16,8 +16,70 @@ namespace YtDlpWrapper {
             } catch {}
         }
 
+        static double ReadMp4MvhdDuration(string filePath) {
+            try {
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                    long fileLen = fs.Length;
+                    if (fileLen < 64) return 0;
+                    byte[] hdr = new byte[16];
+                    long pos = 0;
+                    while (pos + 8 <= fileLen) {
+                        fs.Seek(pos, SeekOrigin.Begin);
+                        if (fs.Read(hdr, 0, 8) < 8) break;
+                        uint size32 = (uint)((hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]);
+                        long boxSize = size32;
+                        int headerBytes = 8;
+                        if (boxSize == 1) {
+                            if (pos + 16 > fileLen || fs.Read(hdr, 8, 8) < 8) break;
+                            ulong size64 = ((ulong)hdr[8] << 56) | ((ulong)hdr[9] << 48) | ((ulong)hdr[10] << 40) | ((ulong)hdr[11] << 32)
+                                         | ((ulong)hdr[12] << 24) | ((ulong)hdr[13] << 16) | ((ulong)hdr[14] << 8) | hdr[15];
+                            boxSize = (long)size64;
+                            headerBytes = 16;
+                        } else if (boxSize == 0) {
+                            boxSize = fileLen - pos;
+                        }
+                        if (boxSize < headerBytes || pos + boxSize > fileLen) break;
+                        if (hdr[4] == 'm' && hdr[5] == 'o' && hdr[6] == 'o' && hdr[7] == 'v') {
+                            long subPos = pos + headerBytes;
+                            long moovEnd = pos + boxSize;
+                            while (subPos + 8 <= moovEnd) {
+                                fs.Seek(subPos, SeekOrigin.Begin);
+                                if (fs.Read(hdr, 0, 8) < 8) break;
+                                uint subSize = (uint)((hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]);
+                                if (subSize < 8 || subPos + subSize > moovEnd) break;
+                                if (hdr[4] == 'm' && hdr[5] == 'v' && hdr[6] == 'h' && hdr[7] == 'd') {
+                                    byte[] mvhd = new byte[32];
+                                    fs.Seek(subPos + 8, SeekOrigin.Begin);
+                                    int r = fs.Read(mvhd, 0, Math.Min(32, (int)subSize - 8));
+                                    if (r >= 20 && mvhd[0] == 0) {
+                                        uint ts = (uint)((mvhd[12] << 24) | (mvhd[13] << 16) | (mvhd[14] << 8) | mvhd[15]);
+                                        uint dur = (uint)((mvhd[16] << 24) | (mvhd[17] << 16) | (mvhd[18] << 8) | mvhd[19]);
+                                        if (ts > 0) return (double)dur / ts;
+                                    } else if (r >= 32 && mvhd[0] == 1) {
+                                        uint ts = (uint)((mvhd[20] << 24) | (mvhd[21] << 16) | (mvhd[22] << 8) | mvhd[23]);
+                                        ulong dur = ((ulong)mvhd[24] << 56) | ((ulong)mvhd[25] << 48) | ((ulong)mvhd[26] << 40) | ((ulong)mvhd[27] << 32)
+                                                  | ((ulong)mvhd[28] << 24) | ((ulong)mvhd[29] << 16) | ((ulong)mvhd[30] << 8) | mvhd[31];
+                                        if (ts > 0) return (double)dur / ts;
+                                    }
+                                    return 0;
+                                }
+                                subPos += subSize;
+                            }
+                            return 0;
+                        }
+                        pos += boxSize;
+                    }
+                }
+            } catch {}
+            return 0;
+        }
+
         static double GetMediaDuration(string filePath, string ffmpegPath) {
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return 0;
+            if (filePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) || filePath.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase) || filePath.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)) {
+                double fastDur = ReadMp4MvhdDuration(filePath);
+                if (fastDur > 0.1) return fastDur;
+            }
             try {
                 ProcessStartInfo psi = new ProcessStartInfo {
                     FileName = ffmpegPath,
@@ -41,9 +103,67 @@ namespace YtDlpWrapper {
             return 0;
         }
 
+        static string FindNodeRuntime(string exeDir) {
+            string rel = Path.GetFullPath(Path.Combine(exeDir, @"..\node\node.exe"));
+            if (File.Exists(rel)) return rel;
+            string fallback = @"D:\HyperClip\HyperClip-TestCustomer-20260616-224538\app\_internal\resources\node\node.exe";
+            return File.Exists(fallback) ? fallback : null;
+        }
+
+        static string[] WithNodeRuntime(string[] args, string exeDir) {
+            foreach (string a in args) {
+                if (a == "--js-runtimes" || a.StartsWith("--js-runtimes=")) return args;
+            }
+            string nodeExe = FindNodeRuntime(exeDir);
+            if (string.IsNullOrEmpty(nodeExe)) return args;
+            string[] next = new string[args.Length + 2];
+            Array.Copy(args, next, args.Length);
+            next[args.Length] = "--js-runtimes";
+            next[args.Length + 1] = "node:" + nodeExe;
+            return next;
+        }
+
+        static bool HasFlag(string[] args, params string[] flags) {
+            foreach (string a in args) {
+                foreach (string f in flags) {
+                    if (string.Equals(a, f, StringComparison.Ordinal)) return true;
+                }
+            }
+            return false;
+        }
+
+        static int RunPassthrough(string exe, string[] args) {
+            if (!HasFlag(args, "--version", "-h", "--help", "-U", "--update")) {
+                args = WithNodeRuntime(args, AppDomain.CurrentDomain.BaseDirectory);
+            }
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = exe;
+            string fullArgs = "";
+            foreach (string a in args) {
+                if (fullArgs.Length > 0) fullArgs += " ";
+                if (string.IsNullOrEmpty(a)) fullArgs += "\"\"";
+                else if (!a.Contains(" ") && !a.Contains("\"")) fullArgs += a;
+                else fullArgs += "\"" + a.Replace("\"", "\\\"") + "\"";
+            }
+            psi.Arguments = fullArgs;
+            psi.UseShellExecute = false;
+            Process p = Process.Start(psi);
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+
         static int Main(string[] args) {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string realYtDlp = Path.Combine(exeDir, "yt-dlp_real.exe");
+
+            // Fast passthrough for version/update/metadata-only queries (avoid AgeGate/settings overhead)
+            if (HasFlag(args, "--version", "-U", "--update", "-F", "--list-formats", "-g", "--get-url", "-J", "--dump-json", "--skip-download", "-h", "--help")) {
+                if (!File.Exists(realYtDlp)) {
+                    Console.Error.WriteLine("[wrapper] yt-dlp_real.exe not found: " + realYtDlp);
+                    return 1;
+                }
+                return RunPassthrough(realYtDlp, args);
+            }
 
             // 1. Locate ffmpeg.exe (or ffmpeg_real.exe)
             string ffmpegPath = Path.GetFullPath(Path.Combine(exeDir, @"..\ffmpeg\bin\ffmpeg.exe"));
@@ -80,6 +200,7 @@ namespace YtDlpWrapper {
                 if (mV.Success) targetVideoId = mV.Groups[1].Value;
             }
 
+            double knownSourceDurSec = 0;
             if (!string.IsNullOrEmpty(targetVideoId)) {
                 bool isTooOld = false;
                 string dDir = Environment.GetEnvironmentVariable("HYPERCLIP_DATA_DIR");
@@ -104,11 +225,20 @@ namespace YtDlpWrapper {
                     if (File.Exists(wsFile)) {
                         string wsJson = File.ReadAllText(wsFile);
                         if (wsJson.Contains("\"" + targetVideoId + "\"")) {
-                            if (wsJson.Contains("\"skipped\"") && wsJson.Contains("quá")) {
-                                isTooOld = true;
-                            } else {
-                                // Check if workspaces.json already has a valid publicAtMs or publishedAt (> 1e12 ms)
-                                Match mPub = Regex.Match(wsJson, @"""video_id""\s*:\s*""" + Regex.Escape(targetVideoId) + @"""[^}]*?""(?:publicAtMs|publishedAt)""\s*:\s*(\d{12,15})");
+                            MatchCollection blocks = Regex.Matches(wsJson, @"\{[^{}]*""" + Regex.Escape(targetVideoId) + @"""[^{}]*\}");
+                            foreach (Match blk in blocks) {
+                                string b = blk.Value;
+                                if (b.Contains("\"skipped\"") && b.Contains("quá")) {
+                                    isTooOld = true;
+                                }
+                                Match mOrig = Regex.Match(b, @"""originalDurationSec""\s*:\s*([0-9\.]+)");
+                                if (mOrig.Success) {
+                                    double od = 0;
+                                    if (double.TryParse(mOrig.Groups[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out od) && od > knownSourceDurSec) {
+                                        knownSourceDurSec = od;
+                                    }
+                                }
+                                Match mPub = Regex.Match(b, @"""(?:publicAtMs|publishedAt)""\s*:\s*(\d{12,15})");
                                 if (mPub.Success) {
                                     long pubMs;
                                     if (long.TryParse(mPub.Groups[1].Value, out pubMs) && pubMs > 1000000000000L) {
@@ -335,6 +465,7 @@ namespace YtDlpWrapper {
 
             // 4. Intercept slicing from master video ONLY for explicit part files (_part2, _part3, etc.)
             bool isPartDownload = false;
+            double knownTotalDur = 0;
             if (!string.IsNullOrEmpty(outputPath)) {
                 string fileName = Path.GetFileName(outputPath);
                 string dir = Path.GetDirectoryName(outputPath);
@@ -353,16 +484,22 @@ namespace YtDlpWrapper {
                         Path.Combine(dir, cleanBase + "_h_master.mp4"),
                         Path.Combine(dir, cleanBase + ".mp4.hedge_master.mp4"),
                         Path.Combine(dir, cleanBase + ".hedge_master.mp4"),
-                        Path.Combine(dir, cleanBase + ".mp4.hedge.mp4"),
-                        Path.Combine(dir, cleanBase + ".mp4"),
-                        Path.Combine(dir, baseName + ".mp4")
+                        Path.Combine(dir, cleanBase + ".mp4.hedge.mp4")
                     };
 
                     string masterPath = null;
                     double bestDur = 0;
                     foreach (string cand in candFiles) {
                         if (File.Exists(cand)) {
+                            long fLen = 0;
+                            try { fLen = new FileInfo(cand).Length; } catch {}
+                            if (fLen < 65536) continue;
                             double d = GetMediaDuration(cand, ffmpegPath);
+                            if (d <= 0.5 && cand.EndsWith("_master.mp4", StringComparison.OrdinalIgnoreCase)) {
+                                // Purge corrupt/truncated master file left by failed download
+                                try { File.Delete(cand); Log("Deleted corrupt master file: " + cand); } catch {}
+                                continue;
+                            }
                             if (d > bestDur) {
                                 bestDur = d;
                                 masterPath = cand;
@@ -370,62 +507,62 @@ namespace YtDlpWrapper {
                         }
                     }
 
-                    // If duration is still short (< 180s) or no master found, look for any matching video in dir
-                    if (bestDur < 180.0) {
-                        Match mVid = Regex.Match(baseName, @"([a-zA-Z0-9_-]{11})");
-                        if (mVid.Success) {
-                            string vid = mVid.Groups[1].Value;
+                    Match mVid = Regex.Match(baseName, @"([a-zA-Z0-9_-]{11})");
+                    if (mVid.Success) {
+                        string vid = mVid.Groups[1].Value;
+                        if (bestDur < 180.0) {
                             try {
-                                foreach (string f in Directory.GetFiles(dir, "*" + vid + "*.mp4")) {
+                                foreach (string f in Directory.GetFiles(dir, "*" + vid + "*_master*.mp4")) {
                                     string fn = Path.GetFileName(f);
                                     if (fn.Contains("_part") || fn.Contains("_chunk") || fn.Contains(".trim")) continue;
+                                    long fLen = 0;
+                                    try { fLen = new FileInfo(f).Length; } catch {}
+                                    if (fLen < 65536) continue;
                                     double d = GetMediaDuration(f, ffmpegPath);
+                                    if (d <= 0.5) {
+                                        try { File.Delete(f); Log("Deleted corrupt master file: " + f); } catch {}
+                                        continue;
+                                    }
                                     if (d > bestDur) {
                                         bestDur = d;
                                         masterPath = f;
                                     }
                                 }
                             } catch {}
-
-                            // If still short, check history.json
-                            if (bestDur < 180.0) {
-                                try {
-                                    string histFile = Path.Combine(dataDir, "history.json");
-                                    if (File.Exists(histFile)) {
-                                        string hJson = File.ReadAllText(histFile);
-                                        Match mH = Regex.Match(hJson, string.Format(@"""videoId""\s*:\s*""{0}""[\s\S]*?""durationSec""\s*:\s*([0-9\.]+)", vid));
-                                        if (mH.Success) {
-                                            double hDur = 0;
-                                            if (double.TryParse(mH.Groups[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out hDur) && hDur > 0) {
-                                                bestDur = hDur;
-                                                Log(string.Format("Resolved video {0} duration {1}s from history.json", vid, hDur));
-                                            }
-                                        }
-                                    }
-                                } catch {}
-                            }
-
-                            // If still short, check workspaces.json
-                            if (bestDur < 180.0) {
-                                try {
-                                    string wsFile = Path.Combine(dataDir, @".hyperclip\workspaces.json");
-                                    if (File.Exists(wsFile)) {
-                                        string wJson = File.ReadAllText(wsFile);
-                                        Match mW = Regex.Match(wJson, string.Format(@"""video_id""\s*:\s*""{0}""[\s\S]*?""durationSec""\s*:\s*([0-9\.]+)", vid));
-                                        if (mW.Success) {
-                                            double wDur = 0;
-                                            if (double.TryParse(mW.Groups[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out wDur) && wDur > 0) {
-                                                bestDur = wDur;
-                                                Log(string.Format("Resolved video {0} duration {1}s from workspaces.json", vid, wDur));
-                                            }
-                                        }
-                                    }
-                                } catch {}
-                            }
                         }
+
+                        // Resolve total video duration from history/workspaces WITHOUT overwriting masterPath's actual file duration!
+                        knownTotalDur = bestDur;
+                        try {
+                            string histFile = Path.Combine(dataDir, "history.json");
+                            if (File.Exists(histFile)) {
+                                string hJson = File.ReadAllText(histFile);
+                                Match mH = Regex.Match(hJson, string.Format(@"""videoId""\s*:\s*""{0}""[\s\S]*?""durationSec""\s*:\s*([0-9\.]+)", vid));
+                                if (mH.Success) {
+                                    double hDur = 0;
+                                    if (double.TryParse(mH.Groups[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out hDur) && hDur > knownTotalDur) {
+                                        knownTotalDur = hDur;
+                                    }
+                                }
+                            }
+                        } catch {}
+
+                        try {
+                            string wsFile = Path.Combine(dataDir, @".hyperclip\workspaces.json");
+                            if (File.Exists(wsFile)) {
+                                string wJson = File.ReadAllText(wsFile);
+                                Match mW = Regex.Match(wJson, string.Format(@"""video_id""\s*:\s*""{0}""[\s\S]*?""(?:originalDurationSec|durationSec)""\s*:\s*([0-9\.]+)", vid));
+                                if (mW.Success) {
+                                    double wDur = 0;
+                                    if (double.TryParse(mW.Groups[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out wDur) && wDur > knownTotalDur) {
+                                        knownTotalDur = wDur;
+                                    }
+                                }
+                            }
+                        } catch {}
                     }
 
-                    double masterDur = bestDur;
+                    double masterDur = (knownTotalDur > bestDur) ? knownTotalDur : bestDur;
                     bool hasSavedPlan = false;
                     bool savedPlanEnabled = false;
                     int savedParts = 0;
@@ -475,9 +612,11 @@ namespace YtDlpWrapper {
                     }
 
                     // A sidecar plan is immutable for this video. Use live settings only for legacy jobs without one.
+                    double trimCapSec = (trimLimit > 0 && trimLimit < 900) ? Math.Max(60.0, trimLimit * 60.0) : 0;
+                    double unclippedTotal = (masterDur > 0) ? masterDur : ((trimCapSec > 0) ? trimCapSec : 660.0);
                     double effectiveTotal = hasSavedPlan
                         ? savedTotalSec
-                        : ((masterDur > 0) ? masterDur : ((trimLimit > 0 && trimLimit < 900) ? trimLimit * 60.0 : 660.0));
+                        : ((trimCapSec > 0 && unclippedTotal > trimCapSec) ? trimCapSec : unclippedTotal);
                     int effectiveP1 = hasSavedPlan ? savedP1Sec : p1Sec;
                     double remainSec = Math.Max(0, effectiveTotal - effectiveP1);
                     int effectiveP2 = 0;
@@ -530,8 +669,12 @@ namespace YtDlpWrapper {
                         durSec = effectiveP3;
                     }
 
-                    // A) If master video exists, SLICE LOCALLY (50ms, zero network)
-                    if (File.Exists(masterPath) && File.Exists(ffmpegPath)) {
+                    // A) If master video on disk actually covers this part's timeline, SLICE LOCALLY (50ms, zero network)
+                    bool masterCoversPart = !string.IsNullOrEmpty(masterPath) && File.Exists(masterPath) && bestDur >= (startSec + Math.Min(durSec, 15.0));
+                    if (!masterCoversPart && !string.IsNullOrEmpty(masterPath)) {
+                        Log(string.Format("Master candidate '{0}' duration {1:F1}s does not cover part {2} [{3}s..{4}s] -> using network download-sections fallback", masterPath, bestDur, partNum, startSec, startSec + durSec));
+                    }
+                    if (masterCoversPart && File.Exists(ffmpegPath)) {
                         try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch {}
                         ProcessStartInfo psiFmt = new ProcessStartInfo();
                         psiFmt.FileName = ffmpegPath;
@@ -579,12 +722,63 @@ namespace YtDlpWrapper {
                 }
             }
 
-            // 4b. If master video or single video download:
-            // When autoSplitEnabled && p1Sec > 0, download ONLY Part 1 (0..p1Sec) for fastest E2E!
-            // Part 2+ will be downloaded on-demand via SplitChain's --download-sections fallback.
+            // 4b. Determine download quality first so master vs fast-P1 routing can choose the optimal path
+            string targetQ = "720";
+            if (autoDownloadQuality == "360") {
+                targetQ = "360";
+            } else if (autoRenderResolution.Contains("720") || autoDownloadQuality == "720") {
+                targetQ = "720";
+            } else if (autoRenderResolution.Contains("1080") || autoDownloadQuality == "1080") {
+                targetQ = "1080";
+            }
+
+            // 4c. Master/single video download routing:
+            // When aria2c.exe is present and video size is reasonable (<=30m at 360p or <=15m at 720p/1080p),
+            // strip --download-sections so yt-dlp invokes 16-connection aria2c (~50 MB/s), saves _master.mp4,
+            // trims Part 1 locally (~50ms), and lets Part 2+ slice locally (~50ms) with zero re-download!
+            string ariaExe = Path.Combine(exeDir, "aria2c.exe");
+            bool hasAria2 = File.Exists(ariaExe);
             bool downloadedP1Only = false;
             if (!isPartDownload) {
-                if (autoSplitEnabled && p1Sec > 0 && (trimLimit <= 0 || trimLimit >= 900 || p1Sec < (int)Math.Round(trimLimit * 60.0))) {
+                int totalTrimSecCfg = (trimLimit >= 900 || trimLimit <= 0) ? 0 : (int)Math.Max(60, Math.Round(trimLimit * 60.0));
+                bool wantPart1Split = autoSplitEnabled && p1Sec > 0 && (totalTrimSecCfg <= 0 || p1Sec < totalTrimSecCfg);
+                bool useAria2Master = hasAria2 && (
+                    (targetQ == "360" && (knownSourceDurSec <= 0 || knownSourceDurSec <= 1800)) ||
+                    (knownSourceDurSec > 0 && knownSourceDurSec <= 900)
+                );
+
+                if (useAria2Master) {
+                    System.Collections.Generic.List<string> cleanArgs = new System.Collections.Generic.List<string>();
+                    bool hasDownloader = false;
+                    bool hasDownloaderArgs = false;
+                    bool hasForceIpv4 = false;
+                    for (int i = 0; i < args.Length; i++) {
+                        if (args[i] == "--download-sections" && i + 1 < args.Length) {
+                            Log(string.Format("Aria2c 16-thread master mode: stripping section constraint '{0}' (dur={1:F0}s, q={2})", args[i + 1], knownSourceDurSec, targetQ));
+                            i++;
+                            continue;
+                        }
+                        if (args[i] == "--downloader" || args[i].StartsWith("--downloader=")) hasDownloader = true;
+                        if (args[i] == "--downloader-args" || args[i].StartsWith("--downloader-args=")) hasDownloaderArgs = true;
+                        if (args[i] == "--force-ipv4" || args[i] == "-4") hasForceIpv4 = true;
+                        cleanArgs.Add(args[i]);
+                    }
+                    if (!hasDownloader) {
+                        cleanArgs.Add("--downloader");
+                        cleanArgs.Add("aria2c");
+                        cleanArgs.Add("--downloader");
+                        cleanArgs.Add("dash,m3u8:native");
+                    }
+                    if (!hasDownloaderArgs) {
+                        cleanArgs.Add("--downloader-args");
+                        cleanArgs.Add("aria2c:-x 16 -s 16 -k 1M");
+                    }
+                    if (!hasForceIpv4) {
+                        cleanArgs.Add("--force-ipv4");
+                    }
+                    args = cleanArgs.ToArray();
+                    downloadedP1Only = false;
+                } else if (wantPart1Split) {
                     TimeSpan tsP1 = TimeSpan.FromSeconds(p1Sec);
                     string p1Section = string.Format("*00:00:00-{0:D2}:{1:D2}:{2:D2}",
                         (int)tsP1.TotalHours, tsP1.Minutes, tsP1.Seconds);
@@ -644,16 +838,6 @@ namespace YtDlpWrapper {
                 }
             }
 
-            // 4c. Ensure download resolution strictly matches user setting (360p vs 720p vs 1080p)
-            string targetQ = "720";
-            if (autoDownloadQuality == "360") {
-                targetQ = "360";
-            } else if (autoRenderResolution.Contains("720") || autoDownloadQuality == "720") {
-                targetQ = "720";
-            } else if (autoRenderResolution.Contains("1080") || autoDownloadQuality == "1080") {
-                targetQ = "1080";
-            }
-
             // 4d. Strip broken extractor-args that trigger YouTube SABR experiment blocking 1080p formats
             System.Collections.Generic.List<string> cleanArgsList = new System.Collections.Generic.List<string>();
             for (int i = 0; i < args.Length; i++) {
@@ -693,11 +877,12 @@ namespace YtDlpWrapper {
                 }
             }
 
-            // 5. Run real yt-dlp
+            // 5. Run real yt-dlp (ensure embedded Node.js runtime is enabled for YouTube EJS challenges)
             if (!File.Exists(realYtDlp)) {
                 Console.Error.WriteLine("[wrapper] yt-dlp_real.exe not found: " + realYtDlp);
                 return 1;
             }
+            args = WithNodeRuntime(args, exeDir);
 
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = realYtDlp;
@@ -713,6 +898,15 @@ namespace YtDlpWrapper {
 
             Process p = Process.Start(psi);
             p.WaitForExit();
+
+            if (p.ExitCode != 0 && !string.IsNullOrEmpty(outputPath) && File.Exists(outputPath)) {
+                try {
+                    if (new FileInfo(outputPath).Length < 65536) {
+                        File.Delete(outputPath);
+                        Log("Deleted tiny/corrupt failed download artifact: " + outputPath);
+                    }
+                } catch {}
+            }
 
             // 6. If this was a full master video download (not P1-only fast E2E), create _master.mp4 snapshot for local part slicing
             if (!isPartDownload && !downloadedP1Only && p.ExitCode == 0 && !string.IsNullOrEmpty(outputPath) && File.Exists(outputPath)) {
@@ -732,27 +926,36 @@ namespace YtDlpWrapper {
                             string hMaster = Path.Combine(dir, cleanName + "_h_master.mp4");
                             try { File.Copy(outputPath, hMaster, true); } catch {}
 
-                            // Trim Part 1 outputPath to effectiveP1 (matching autoSplit setting & actual video duration) so it never overlaps Part 2
-                            if (autoSplitEnabled && p1Sec > 0 && File.Exists(ffmpegPath)) {
+                            // Trim Part 1 / single outputPath locally to match autoSplit / defaultTrimLimit
+                            if (File.Exists(ffmpegPath)) {
                                 double outDur = GetMediaDuration(outputPath, ffmpegPath);
-                                int totalTrimSecCfg = (trimLimit >= 900 || trimLimit <= 0) ? (int)Math.Round(outDur) : (int)Math.Max(60, Math.Round(trimLimit * 60.0));
-                                int effTotal = (outDur > 10.0) ? Math.Min(totalTrimSecCfg, (int)Math.Round(outDur)) : totalTrimSecCfg;
-                                int effP1 = p1Sec;
-                                if (effTotal > 0 && effTotal < totalTrimSecCfg) {
-                                    if (splitMode == "minutes" || subMode == "custom_p1" || (p1 > 0 && splitMode != "parts")) {
-                                        effP1 = Math.Min(effTotal, Math.Max(1, (int)Math.Round(p1 * 60.0)));
-                                        if (effTotal - effP1 < 30) effP1 = effTotal;
-                                    } else if (parts == 2 || subMode == "parts_2") {
-                                        effP1 = (int)Math.Ceiling(effTotal / 2.0);
-                                    } else {
-                                        effP1 = (int)Math.Ceiling(effTotal / 3.0);
+                                int trimTargetSec = 0;
+                                int effTotal = 0;
+                                if (autoSplitEnabled && p1Sec > 0) {
+                                    int totalTrimSecCfg = (trimLimit >= 900 || trimLimit <= 0) ? (int)Math.Round(outDur) : (int)Math.Max(60, Math.Round(trimLimit * 60.0));
+                                    effTotal = (outDur > 10.0) ? Math.Min(totalTrimSecCfg, (int)Math.Round(outDur)) : totalTrimSecCfg;
+                                    int effP1 = p1Sec;
+                                    if (effTotal > 0 && effTotal < totalTrimSecCfg) {
+                                        if (splitMode == "minutes" || subMode == "custom_p1" || (p1 > 0 && splitMode != "parts")) {
+                                            effP1 = Math.Min(effTotal, Math.Max(1, (int)Math.Round(p1 * 60.0)));
+                                            if (effTotal - effP1 < 30) effP1 = effTotal;
+                                        } else if (parts == 2 || subMode == "parts_2") {
+                                            effP1 = (int)Math.Ceiling(effTotal / 2.0);
+                                        } else {
+                                            effP1 = (int)Math.Ceiling(effTotal / 3.0);
+                                        }
                                     }
+                                    trimTargetSec = effP1;
+                                } else if (!autoSplitEnabled && trimLimit > 0 && trimLimit < 900) {
+                                    trimTargetSec = (int)Math.Max(60, Math.Round(trimLimit * 60.0));
+                                    effTotal = (int)Math.Min(trimTargetSec, Math.Round(outDur));
                                 }
-                                if (effP1 > 0 && outDur > effP1 + 2.0) {
+
+                                if (trimTargetSec > 0 && outDur > trimTargetSec + 2.0) {
                                     string tmpP1 = outputPath + ".p1trim.mp4";
                                     ProcessStartInfo psiP1 = new ProcessStartInfo {
                                         FileName = ffmpegPath,
-                                        Arguments = string.Format("-y -ss 0 -i \"{0}\" -t {1} -c copy \"{2}\"", masterSnapshot, effP1, tmpP1),
+                                        Arguments = string.Format("-y -ss 0 -i \"{0}\" -t {1} -c copy \"{2}\"", masterSnapshot, trimTargetSec, tmpP1),
                                         UseShellExecute = false,
                                         CreateNoWindow = true
                                     };
@@ -761,7 +964,7 @@ namespace YtDlpWrapper {
                                         if (pP1.ExitCode == 0 && File.Exists(tmpP1) && new FileInfo(tmpP1).Length > 1000) {
                                             File.Copy(tmpP1, outputPath, true);
                                             try { File.Delete(tmpP1); } catch {}
-                                            Log(string.Format("Trimmed Part 1 output from {0:F1}s to {1}s (effTotal={2}s, matching autoSplit setting)", outDur, effP1, effTotal));
+                                            Log(string.Format("Trimmed output from {0:F1}s to {1}s (effTotal={2}s)", outDur, trimTargetSec, effTotal));
                                         }
                                     }
                                 }
