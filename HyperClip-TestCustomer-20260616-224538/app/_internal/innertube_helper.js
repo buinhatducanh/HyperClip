@@ -22,7 +22,7 @@ function ensureShutdownWatcher() {
         break;
       }
     }
-  } catch (e) {}
+  } catch (e) { }
 }
 
 function ensureAutoOpenAdsPower() {
@@ -35,57 +35,347 @@ function ensureAutoOpenAdsPower() {
       path.resolve(__dirname, '../../../app/data/.hyperclip/settings.json'),
       'D:/HyperClip/HyperClip-TestCustomer-20260616-224538/HyperClip-Data/.hyperclip/settings.json'
     ].filter(Boolean);
-    let isTiktokEnabled = false;
+    let shouldStart = false;
     for (const sp of settingsCandidates) {
       if (fs.existsSync(sp)) {
         try {
           const s = JSON.parse(fs.readFileSync(sp, 'utf8'));
-          const val = s?.settings?.tiktokUploadEnabled ?? s?.tiktokUploadEnabled;
-          if (val === true) {
-            isTiktokEnabled = true;
+          const valUpload = s?.settings?.tiktokUploadEnabled ?? s?.tiktokUploadEnabled;
+          const valPrewarm = s?.settings?.tiktokPrewarmOnStartup ?? s?.tiktokPrewarmOnStartup;
+          if (valUpload === true || valPrewarm === true) {
+            shouldStart = true;
             break;
           }
-        } catch (e) {}
+        } catch (e) { }
       }
     }
-    if (!isTiktokEnabled) return;
+    if (!shouldStart) {
+      const tiktokCandidates = [
+        DATA_DIR ? path.join(DATA_DIR, '.hyperclip', 'tiktok.json') : null,
+        path.resolve(__dirname, '../../HyperClip-Data/.hyperclip/tiktok.json'),
+        'D:/HyperClip/HyperClip-TestCustomer-20260616-224538/HyperClip-Data/.hyperclip/tiktok.json'
+      ].filter(Boolean);
+      for (const tp of tiktokCandidates) {
+        if (fs.existsSync(tp)) {
+          try {
+            const td = JSON.parse(fs.readFileSync(tp, 'utf8'));
+            if (Array.isArray(td.accounts) && td.accounts.length > 0) {
+              shouldStart = true;
+              break;
+            }
+          } catch (_) { }
+        }
+      }
+    }
+    if (!shouldStart) return;
 
     const startScripts = [
       path.resolve(__dirname, '../../tools/start_assigned_adspower.js'),
-      path.resolve(__dirname, '../../../tools/start_assigned_adspower.js')
+      path.resolve(__dirname, '../../../tools/start_assigned_adspower.js'),
+      'D:/HyperClip/tools/start_assigned_adspower.js',
+      'D:/HyperClip/HyperClip-TestCustomer-20260616-224538/tools/start_assigned_adspower.js'
     ];
     for (const startScript of startScripts) {
       if (fs.existsSync(startScript)) {
-        cp.spawn(process.execPath, [startScript], {
+        const nodeExe = process.execPath;
+        cp.spawn(nodeExe, [startScript], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
-          env: process.env
+          env: Object.assign({}, process.env, { HYPERCLIP_INVOKED_BY_DAEMON: '1' })
         }).unref();
         break;
       }
     }
-  } catch (e) {}
+  } catch (e) { }
 }
 
 try {
   ensureShutdownWatcher();
   ensureAutoOpenAdsPower();
-} catch (e) {}
+} catch (e) { }
 // innertube_helper.js â€” Spawned by Rust InnertubeClient for youtubei.js v17
 // JSON-RPC: stdin requests -> stdout OR temp file responses
 // v4 â€” Persistent daemon mode for fast polling + LockupView extraction + handleâ†’UC ID resolution
 
-const { Innertube, Log } = require('youtubei.js');
+const { Innertube, Log, Platform } = require('youtubei.js');
+// Register JS evaluator so youtubei.js v17 can decipher n/sig parameters for TV_SIMPLY/MWEB/WEB.
+try {
+  if (Platform && Platform.shim) {
+    Platform.shim.eval = async (data, env) => {
+      const properties = [];
+      if (env && env.n) properties.push('n: exportedVars.nFunction(' + JSON.stringify(env.n) + ')');
+      if (env && env.sig) properties.push('sig: exportedVars.sigFunction(' + JSON.stringify(env.sig) + ')');
+      const code = data.output + '\nreturn { ' + properties.join(', ') + ' }';
+      return new Function(code)();
+    };
+  }
+} catch (_) { }
 // Daemon stderr is drained into the Rust log since pass 15 â€” youtubei.js
 // parser warnings ([YOUTUBEJS][Parser] ChipBarView dumps etc.) flooded it
 // with ~5.8k lines/min (62% of customer log 2026-07-14). Only our own dlog()
 // diagnostics belong on stderr.
-try { Log.setLevel(Log.Level.NONE); } catch (_) {}
+try { Log.setLevel(Log.Level.NONE); } catch (_) { }
 
 const clientPromises = new Map(); // cookieStr -> Promise<Innertube>
 let currentCookie = '';
 const resolvedChannelCache = new Map(); // '@handle' -> 'UC...'
+
+// ─── AgeGate: Strict Age Filtering & Auto-Quarantine Engine ───
+const tooOldVideosSet = new Set();
+
+function getEffectiveDataDir() {
+  if (DATA_DIR && fs.existsSync(DATA_DIR)) return DATA_DIR;
+  const cands = [
+    'D:/HyperClip/HyperClip-TestCustomer-20260616-224538/HyperClip-Data',
+    path.resolve(__dirname, '../../../HyperClip-Data'),
+    path.resolve(__dirname, '../../HyperClip-Data')
+  ];
+  for (const c of cands) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'D:/HyperClip/HyperClip-TestCustomer-20260616-224538/HyperClip-Data';
+}
+
+function getMaxAgeMinutes() {
+  try {
+    const sFile = path.join(getEffectiveDataDir(), '.hyperclip', 'settings.json');
+    if (fs.existsSync(sFile)) {
+      const s = JSON.parse(fs.readFileSync(sFile, 'utf8'));
+      const val = s?.settings?.autoDownloadMaxAgeMinutes ?? s?.autoDownloadMaxAgeMinutes;
+      if (typeof val === 'number' && val > 0) return val;
+    }
+  } catch (_) { }
+  return 500;
+}
+
+function safeWriteFileSync(filePath, content) {
+  const tmpPath = filePath + '.' + process.pid + '.' + Date.now() + '.tmp';
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.writeFileSync(filePath, content, 'utf8'); } catch (_) { }
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) { }
+  }
+}
+
+function loadQuarantinedVideos() {
+  try {
+    const qFile = path.join(getEffectiveDataDir(), '.hyperclip', 'skipped_too_old.json');
+    if (fs.existsSync(qFile)) {
+      const arr = JSON.parse(fs.readFileSync(qFile, 'utf8'));
+      if (Array.isArray(arr)) {
+        arr.forEach(id => { if (typeof id === 'string') tooOldVideosSet.add(id); });
+      }
+    }
+  } catch (_) { }
+}
+loadQuarantinedVideos();
+
+function isVideoQuarantined(videoId) {
+  if (!videoId || typeof videoId !== 'string') return false;
+  if (tooOldVideosSet.has(videoId)) return true;
+  loadQuarantinedVideos();
+  return tooOldVideosSet.has(videoId);
+}
+
+function isLabelExceedingMaxAge(label, maxMinutes) {
+  if (!label) return false;
+  const l = String(label).toLowerCase().replace(/\u00a0/g, ' ').trim();
+  const maxM = maxMinutes || getMaxAgeMinutes();
+
+  // 0. Upcoming premieres / scheduled streams: don't classify as exceeding age (handled by upcoming check)
+  const upcomingMarkers = ['premiere in', 'premieres in', 'sau', '후', 'にプレミア公開', '공개 예정', 'scheduled'];
+  const hasPastMarker = ['ago', 'trước', '前', '전', 'streamed', 'premiered', 'đã công chiếu', 'đã phát'].some(m => l.includes(m));
+  if (!hasPastMarker && upcomingMarkers.some(m => l.includes(m))) {
+    return false;
+  }
+
+  // 0b. Live / Premiering right now / Brand new items
+  const freshMarkers = [
+    'watching', 'đang xem', 'đang phát', 'live', 'trực tiếp', 'viewers',
+    'just now', 'vừa xong', 'mới', 'new', '방금', '최신', '실시간', '新着'
+  ];
+  if (!hasPastMarker && freshMarkers.some(m => l.includes(m)) && !/\b\d+\s*(?:day|week|month|year|hour|ngày|tuần|tháng|năm|giờ)\b/.test(l)) {
+    return false;
+  }
+
+  // 1. Absolute past years: "2019", "2020", "2021", "2022", "2023", "2024", "2025"
+  if (/\b(?:19\d\d|20[0-2][0-5])\b/.test(l)) return true;
+
+  // 2. Units >= 1 year
+  const mYears = l.match(/(\d+)\s*(?:years?|yrs?|y|năm|年|년|jahre?|ans?|años?|лет|год)(?![a-zA-Z0-9])/);
+  if (mYears) {
+    const years = parseInt(mYears[1], 10);
+    if (years * 525600 > maxM) return true;
+  } else if (['year', 'năm', '年', '년', 'jahr', 'año'].some(u => l.includes(u))) {
+    if (525600 > maxM) return true;
+  }
+
+  // 3. Units >= 1 month
+  const mMonths = l.match(/(\d+)\s*(?:months?|mos?|tháng|月|개월|달|monate?|mois|meses?|месяц)(?![a-zA-Z0-9])/);
+  if (mMonths) {
+    const months = parseInt(mMonths[1], 10);
+    if (months * 43200 > maxM) return true;
+  } else if (['month', 'tháng', '月', '개월', 'monat', 'mois', 'mes'].some(u => l.includes(u))) {
+    if (43200 > maxM) return true;
+  }
+
+  // 4. Units >= 1 week
+  const mWeeks = l.match(/(\d+)\s*(?:weeks?|wks?|w|tuần|週|주|woche|semaines?|semanas?|недел)(?![a-zA-Z0-9])/);
+  if (mWeeks) {
+    const weeks = parseInt(mWeeks[1], 10);
+    if (weeks * 10080 > maxM) return true;
+  } else if (['week', 'tuần', '週', '주', 'woche', 'semaine', 'semana'].some(u => l.includes(u))) {
+    if (10080 > maxM) return true;
+  }
+
+  // 5. Units >= 1 day
+  const mDays = l.match(/(\d+)\s*(?:days?|d|ngày|日|일|tage?|jours?|días?|дне|суток)(?![a-zA-Z0-9])/);
+  if (mDays) {
+    const days = parseInt(mDays[1], 10);
+    if (days * 1440 > maxM) return true;
+    if (maxM < 1440) return true;
+  } else {
+    const dayWords = ['day', 'ngày', '日', '일', 'tag', 'jour', 'día'];
+    if (dayWords.some(u => l.includes(u))) {
+      if (maxM < 1440) return true;
+    }
+  }
+
+  // 6. Check hours: "10 hours ago", "10h ago", "10 giờ trước"
+  const mHours = l.match(/(\d+)\s*(?:hours?|hrs?|h|giờ|時間|時|시간|시|stunden?|heures?|horas?|час)(?![a-zA-Z0-9])/);
+  if (mHours) {
+    const hours = parseInt(mHours[1], 10);
+    if (hours * 60 > maxM) return true;
+    if ((hours * 60 + 30) > maxM) return true;
+  }
+
+  // 7. Check minutes: "550 mins ago", "600m ago", "30 phút trước"
+  const mMins = l.match(/(\d+)\s*(?:minutes?|mins?|m|phút|分|분|минут)(?![a-zA-Z0-9])/);
+  if (mMins) {
+    const mins = parseInt(mMins[1], 10);
+    if (mins > maxM) return true;
+  }
+
+  return false;
+}
+
+function markVideoTooOld(videoId, reason, channelId) {
+  if (!videoId || typeof videoId !== 'string') return;
+  tooOldVideosSet.add(videoId);
+
+  const dataDir = getEffectiveDataDir();
+  const dotHyper = path.join(dataDir, '.hyperclip');
+
+  // 1. Persist to skipped_too_old.json
+  try {
+    const qFile = path.join(dotHyper, 'skipped_too_old.json');
+    let list = [];
+    if (fs.existsSync(qFile)) {
+      try { list = JSON.parse(fs.readFileSync(qFile, 'utf8')); } catch (_) { }
+    }
+    if (!list.includes(videoId)) {
+      list.push(videoId);
+      safeWriteFileSync(qFile, JSON.stringify(list, null, 2));
+    }
+  } catch (_) { }
+
+  // 2. Add to seen.json so fast_scan permanently ignores it
+  try {
+    const seenFile = path.join(dotHyper, 'channels', 'seen.json');
+    if (fs.existsSync(seenFile)) {
+      const seenData = JSON.parse(fs.readFileSync(seenFile, 'utf8'));
+      if (seenData.channels) {
+        let chKey = channelId;
+        if (!chKey || !seenData.channels[chKey]) {
+          for (const k of Object.keys(seenData.channels)) {
+            if (k && seenData.channels[k].ids && seenData.channels[k].ids.includes(videoId)) {
+              chKey = k;
+              break;
+            }
+          }
+        }
+        if (chKey && seenData.channels[chKey]) {
+          if (!seenData.channels[chKey].ids.includes(videoId)) {
+            seenData.channels[chKey].ids.push(videoId);
+          }
+        } else {
+          for (const k of Object.keys(seenData.channels)) {
+            if (k && seenData.channels[k].ids && !seenData.channels[k].ids.includes(videoId)) {
+              seenData.channels[k].ids.push(videoId);
+            }
+          }
+        }
+        safeWriteFileSync(seenFile, JSON.stringify(seenData));
+      }
+    }
+  } catch (_) { }
+
+  // 3. Mark in workspaces.json
+  try {
+    const wsFile = path.join(dotHyper, 'workspaces.json');
+    if (fs.existsSync(wsFile)) {
+      const wsData = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
+      let modified = false;
+      if (Array.isArray(wsData.workspaces)) {
+        const relatedGroups = new Set();
+        wsData.workspaces.forEach(w => {
+          if ((w.video_id === videoId || (w.id && w.id.includes(videoId))) && w.partGroup) {
+            relatedGroups.add(w.partGroup);
+          }
+        });
+
+        wsData.workspaces.forEach(w => {
+          const isTarget = (w.video_id === videoId) ||
+            (w.partGroup && relatedGroups.has(w.partGroup)) ||
+            (w.id && w.id.includes(videoId));
+          if (isTarget && w.status !== 'done' && w.status !== 'rendered') {
+            w.status = 'skipped';
+            w.error = `Bỏ qua video cũ theo setting age (${reason || 'quá tuổi'})`;
+            modified = true;
+          }
+        });
+        if (modified) {
+          safeWriteFileSync(wsFile, JSON.stringify(wsData, null, 2));
+        }
+      }
+    }
+  } catch (_) { }
+
+  // 4. Mark in history.json
+  try {
+    const histFiles = [
+      path.join(dataDir, 'history.json'),
+      path.resolve(__dirname, '../../app/data/history.json')
+    ];
+    histFiles.forEach(hf => {
+      if (fs.existsSync(hf)) {
+        const hData = JSON.parse(fs.readFileSync(hf, 'utf8'));
+        let modified = false;
+        if (Array.isArray(hData.entries)) {
+          hData.entries.forEach(e => {
+            const isTarget = (e.videoId === videoId) || (e.id && e.id.includes(videoId));
+            if (isTarget && e.status !== 'done' && e.status !== 'rendered') {
+              e.status = 'skipped';
+              e.error = `Bỏ qua video cũ theo setting age (${reason || 'quá tuổi'})`;
+              modified = true;
+            }
+          });
+          if (modified) fs.writeFileSync(hf, JSON.stringify(hData, null, 2), 'utf8');
+        }
+      }
+    });
+  } catch (_) { }
+
+  // 5. Abort in-flight native download
+  try {
+    abortDownloadBy(null, videoId);
+  } catch (_) { }
+
+  dlog(`[AgeGate] Successfully quarantined video ${videoId} (${reason}) -> aborted download and marked skipped.`);
+}
 
 async function ensureClient(cookieStr) {
   currentCookie = cookieStr;
@@ -96,7 +386,7 @@ async function ensureClient(cookieStr) {
     clientPromises.set(cookieStr, p);
     return p;
   }
-  const promise = Innertube.create({ cookie: cookieStr, retrieve_player: false });
+  const promise = Innertube.create({ cookie: cookieStr, retrieve_player: true });
   clientPromises.set(cookieStr, promise);
   // Cap the per-cookie client cache: YouTube rotates SIDCC/PSIDTS roughly every
   // minute, so a 24/7 daemon would otherwise accumulate thousands of Innertube
@@ -113,7 +403,7 @@ async function resolveChannelId(yt, rawId) {
   let decodedId = rawId;
   try {
     decodedId = decodeURIComponent(rawId);
-  } catch (_) {}
+  } catch (_) { }
   const id = decodedId.replace(/^@/, '');
   if (id.startsWith('UC') && id.length >= 22) return id;
   const cacheKey = '@' + id.toLowerCase();
@@ -130,7 +420,7 @@ async function resolveChannelId(yt, rawId) {
       resolvedChannelCache.set(cacheKey, browseId);
       return browseId;
     }
-  } catch (_) {}
+  } catch (_) { }
   // 2. EXACT â€” fetch the @handle page HTML, take the canonical /channel/UC id.
   try {
     const resp = await fetch(encodeURI(`https://www.youtube.com/@${id}`));
@@ -143,7 +433,7 @@ async function resolveChannelId(yt, rawId) {
         return UC;
       }
     }
-  } catch (_) {}
+  } catch (_) { }
   // 3. LAST RESORT â€” search can return a DIFFERENT channel; prefer the result
   //    whose canonical URL matches the handle, warn when falling back blindly.
   try {
@@ -162,7 +452,7 @@ async function resolveChannelId(yt, rawId) {
       resolvedChannelCache.set(cacheKey, pick.id);
       return pick.id;
     }
-  } catch (_) {}
+  } catch (_) { }
   return decodedId;
 }
 
@@ -218,7 +508,7 @@ function parseRelativeTime(text) {
   // Split by common delimiters to isolate the relative time part
   const parts = cleanText.split(/[\u2022\u00b7\u2023\u2043|•·-]/);
   let timePart = cleanText;
-  
+
   // Look for the part that contains relative time indicators
   const indicators = ['ago', 'trước', '前', '전', 'hour', 'min', 'day', 'week', 'month', 'year', 'giây', 'phút', 'giờ', 'ngày', 'tuần', 'tháng', 'năm', '秒', '分', '時', '時間', '日', '週', '月', '年', '초', '분', '시', '시간', '일', '주', '달', '해'];
   for (const part of parts) {
@@ -228,12 +518,12 @@ function parseRelativeTime(text) {
       break;
     }
   }
-  
+
   // Handle "New", "Mới", "Live", "Trực tiếp", "Đang phát trực tiếp", etc., if no numeric digit is present
   if (!/\d/.test(timePart)) {
     if (
-      timePart.includes('new') || 
-      timePart.includes('mới') || 
+      timePart.includes('new') ||
+      timePart.includes('mới') ||
       timePart.includes('vừa xong') ||
       timePart.includes('just now') ||
       // Japanese
@@ -255,10 +545,10 @@ function parseRelativeTime(text) {
       timePart.includes('최초 공개') ||
       timePart.includes('시청 중') ||
       // Existing defaults
-      timePart === 'live' || 
-      timePart.includes('trực tiếp') || 
-      timePart.includes('đang phát') || 
-      timePart.includes('premiering') || 
+      timePart === 'live' ||
+      timePart.includes('trực tiếp') ||
+      timePart.includes('đang phát') ||
+      timePart.includes('premiering') ||
       timePart.includes('công chiếu') ||
       timePart.includes('watching') ||
       timePart.includes('đang xem')
@@ -266,86 +556,86 @@ function parseRelativeTime(text) {
       return Date.now();
     }
   }
-  
+
   const m = timePart.match(/(\d+)\s*(.+)/);
   if (m) {
     const val = parseInt(m[1], 10);
     const unit = m[2].trim();
     const now = Date.now();
-    
+
     // Seconds — includes abbreviated "5s ago" format (YouTube sometimes uses it)
     if (
       unit.startsWith('second') || unit.startsWith('sec') || unit === 's ago' ||
-      unit.startsWith('s ') || unit.includes('giây') || 
-      unit.includes('秒') || unit.includes('초') || unit.includes('sekunde') || 
+      unit.startsWith('s ') || unit.includes('giây') ||
+      unit.includes('秒') || unit.includes('초') || unit.includes('sekunde') ||
       unit.includes('segundo') || unit.includes('секунд')
     ) {
       return now - val * 1000;
     }
     // Minutes
     if (
-      unit.startsWith('minute') || unit.startsWith('min') || unit.includes('phút') || 
-      unit.includes('分') || unit.includes('분') || unit.includes('minute') || 
+      unit.startsWith('minute') || unit.startsWith('min') || unit.includes('phút') ||
+      unit.includes('分') || unit.includes('분') || unit.includes('minute') ||
       unit.includes('minuto') || unit.includes('минут')
     ) {
       return now - val * 60 * 1000;
     }
     // Hours
     if (
-      unit.startsWith('hour') || unit.startsWith('hr') || unit.includes('giờ') || 
-      unit.includes('時間') || unit.includes('時') || unit.includes('시간') || unit.includes('시') || unit.includes('stunde') || 
+      unit.startsWith('hour') || unit.startsWith('hr') || unit.includes('giờ') ||
+      unit.includes('時間') || unit.includes('時') || unit.includes('시간') || unit.includes('시') || unit.includes('stunde') ||
       unit.includes('heure') || unit.includes('hora') || unit.includes('час')
     ) {
       return now - val * 3600 * 1000;
     }
     // Days
     if (
-      unit.startsWith('day') || unit.includes('ngày') || unit.includes('日') || 
-      unit.includes('일') || unit.includes('tag') || unit.includes('jour') || 
+      unit.startsWith('day') || unit.includes('ngày') || unit.includes('日') ||
+      unit.includes('일') || unit.includes('tag') || unit.includes('jour') ||
       unit.includes('día') || unit.includes('дне') || unit.includes('суток')
     ) {
       return now - val * 86400 * 1000;
     }
     // Weeks
     if (
-      unit.startsWith('week') || unit.startsWith('wk') || unit.includes('tuần') || 
-      unit.includes('週') || unit.includes('주') || unit.includes('woche') || 
+      unit.startsWith('week') || unit.startsWith('wk') || unit.includes('tuần') ||
+      unit.includes('週') || unit.includes('주') || unit.includes('woche') ||
       unit.includes('semaine') || unit.includes('semana') || unit.includes('недел')
     ) {
       return now - val * 604800 * 1000;
     }
     // Months
     if (
-      unit.startsWith('month') || unit.startsWith('mo') || unit.includes('tháng') || 
-      unit.includes('月') || unit.includes('개월') || unit.includes('달') || 
-      unit.includes('monat') || unit.includes('mois') || unit.includes('mes') || 
+      unit.startsWith('month') || unit.startsWith('mo') || unit.includes('tháng') ||
+      unit.includes('月') || unit.includes('개월') || unit.includes('달') ||
+      unit.includes('monat') || unit.includes('mois') || unit.includes('mes') ||
       unit.includes('месяц')
     ) {
       return now - val * 2592000 * 1000;
     }
     // Years
     if (
-      unit.startsWith('year') || unit.startsWith('yr') || unit.includes('năm') || 
-      unit.includes('年') || unit.includes('년') || unit.includes('jahr') || 
-      unit.includes('an') || unit.includes('año') || unit.includes('лет') || 
+      unit.startsWith('year') || unit.startsWith('yr') || unit.includes('năm') ||
+      unit.includes('年') || unit.includes('년') || unit.includes('jahr') ||
+      unit.includes('an') || unit.includes('año') || unit.includes('лет') ||
       unit.includes('год')
     ) {
       return now - val * 31536000 * 1000;
     }
   }
-  
+
   // Return 1 if there is text, representing a non-empty but non-relative/fixed date string (old video)
   return 1;
 }
 
 function extractPublishedAtFromLockup(lv) {
-  const metadata = lv.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel 
-                || lv.metadata?.lockupMetadataViewModel?.metadata
-                || lv.lockupMetadataViewModel?.metadata?.contentMetadataViewModel
-                || lv.metadata?.contentMetadataViewModel
-                || lv.metadata?.metadata;
+  const metadata = lv.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel
+    || lv.metadata?.lockupMetadataViewModel?.metadata
+    || lv.lockupMetadataViewModel?.metadata?.contentMetadataViewModel
+    || lv.metadata?.contentMetadataViewModel
+    || lv.metadata?.metadata;
   if (!metadata) return 0;
-  
+
   const rows = metadata.metadataRows || metadata.metadata_rows || (metadata.metadataParts ? [metadata] : []);
   if (!rows || rows.length === 0) return 0;
 
@@ -368,11 +658,11 @@ function extractPublishedAtFromLockup(lv) {
 
 function extractDurationFromLockup(lv) {
   let durationSec = 0;
-  const overlays = lv.contentImage?.lockupContentImageViewModel?.overlays 
-                || lv.contentImage?.overlays 
-                || lv.content_image?.overlays 
-                || [];
-                
+  const overlays = lv.contentImage?.lockupContentImageViewModel?.overlays
+    || lv.contentImage?.overlays
+    || lv.content_image?.overlays
+    || [];
+
   for (const overlay of overlays) {
     const renderer = overlay.thumbnailOverlayTimeStatusRenderer;
     if (renderer) {
@@ -402,9 +692,9 @@ function extractDurationFromLockup(lv) {
 function lockupIsUpcoming(lv) {
   try {
     const overlays = lv.contentImage?.lockupContentImageViewModel?.overlays
-                  || lv.contentImage?.overlays
-                  || lv.content_image?.overlays
-                  || [];
+      || lv.contentImage?.overlays
+      || lv.content_image?.overlays
+      || [];
     return JSON.stringify(overlays).includes('UPCOMING');
   } catch (_) { return false; }
 }
@@ -414,7 +704,7 @@ function lockupIsUpcoming(lv) {
 function extractScheduleTextFromLockup(lv) {
   try {
     const metadata = lv.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel
-                  || lv.metadata?.metadata;
+      || lv.metadata?.metadata;
     const rows = metadata?.metadataRows || metadata?.metadata_rows || [];
     const parts = [];
     for (const row of rows) {
@@ -453,25 +743,25 @@ function extractFromLockupView(lv) {
   const videoId = lv.content_id || lv.contentId;
   if (!videoId) return null;
 
-  const title = lv.metadata?.lockupMetadataViewModel?.title?.content 
-             || lv.metadata?.title?.text 
-             || lv.metadata?.title?.runs?.[0]?.text 
-             || '';
+  const title = lv.metadata?.lockupMetadataViewModel?.title?.content
+    || lv.metadata?.title?.text
+    || lv.metadata?.title?.runs?.[0]?.text
+    || '';
 
   const isUpcoming = lockupIsUpcoming(lv);
   let publishedAt = isUpcoming ? 0 : extractPublishedAtFromLockup(lv);
   let durationSec = extractDurationFromLockup(lv);
 
   let thumbnailUrl = '';
-  const sources = lv.contentImage?.lockupContentImageViewModel?.image?.sources 
-               || lv.contentImage?.thumbnailViewModel?.image?.sources
-               || lv.contentImage?.image?.sources
-               || lv.contentImage?.image 
-               || lv.content_image?.image 
-               || [];
+  const sources = lv.contentImage?.lockupContentImageViewModel?.image?.sources
+    || lv.contentImage?.thumbnailViewModel?.image?.sources
+    || lv.contentImage?.image?.sources
+    || lv.contentImage?.image
+    || lv.content_image?.image
+    || [];
   if (sources.length > 0) thumbnailUrl = sources[0].url || '';
   if (!thumbnailUrl && videoId) thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-  
+
   return {
     videoId, title, publishedAt, thumbnailUrl, durationSec,
     upcoming: isUpcoming,
@@ -496,8 +786,8 @@ function normalizeVideo(v) {
     videoId: v.id || v.videoId || '',
     title: (v.title && v.title.text) || v.title || '',
     publishedAt: (v.is_upcoming || v.upcoming) ? 0 : extractPublishedAt(v),
-    thumbnailUrl: (() => { try { const s = [...(v.thumbnails||[])].sort((a,b)=>(b.width||0)-(a.width||0)); return s[0]?.url||''; } catch(_){return'';}})(),
-    durationSec: (() => { try { return v.duration?.seconds||v.duration_seconds||0; } catch(_){return 0;} })(),
+    thumbnailUrl: (() => { try { const s = [...(v.thumbnails || [])].sort((a, b) => (b.width || 0) - (a.width || 0)); return s[0]?.url || ''; } catch (_) { return ''; } })(),
+    durationSec: (() => { try { return v.duration?.seconds || v.duration_seconds || 0; } catch (_) { return 0; } })(),
   };
 }
 
@@ -515,14 +805,14 @@ async function strategyPlaylistInnertube(client, playlistId) {
         .map(v => (v.type === 'LockupView' || v.content_id)
           ? extractFromLockupView(v)
           : {
-              videoId: v.id || '',
-              title: v.title?.text || v.title || '',
-              publishedAt: (v.is_upcoming || v.upcoming) ? 0 : extractPublishedAt(v),
-              thumbnailUrl: v.thumbnails?.[0]?.url || '',
-              durationSec: v.duration?.seconds || 0,
-              upcoming: !!(v.is_upcoming || v.upcoming),
-              scheduleText: '',
-            })
+            videoId: v.id || '',
+            title: v.title?.text || v.title || '',
+            publishedAt: (v.is_upcoming || v.upcoming) ? 0 : extractPublishedAt(v),
+            thumbnailUrl: v.thumbnails?.[0]?.url || '',
+            durationSec: v.duration?.seconds || 0,
+            upcoming: !!(v.is_upcoming || v.upcoming),
+            scheduleText: '',
+          })
         .filter(v => v && v.videoId);
       if (mapped.length > 0) return mapped;
       dlog(`[strategyPlaylistInnertube] ${playlistId}: ${playlist.items.length} item nhÆ°ng 0 cĂ¡i rĂºt Ä‘Æ°á»£c videoId â€” kiá»ƒu item láº¡ (${playlist.items[0]?.type || playlist.items[0]?.constructor?.name})`);
@@ -615,7 +905,7 @@ const HTML_FRESH_PLAYABLE_TTL_MS = 600000;
 
 // stderr is drained into the Rust log (tracing "[InnertubeDaemon]") â€” stdout
 // carries the JSON protocol, NEVER log there.
-function dlog(msg) { try { process.stderr.write(msg + '\n'); } catch (_) {} }
+function dlog(msg) { try { process.stderr.write(msg + '\n'); } catch (_) { } }
 
 // The gate must verify with an ANONYMOUS client, not the session client:
 // yt-dlp's first download attempt runs without cookies, and the operator
@@ -628,7 +918,7 @@ function dlog(msg) { try { process.stderr.write(msg + '\n'); } catch (_) {} }
 let gateClientPromise = null;
 function ensureGateClient() {
   if (!gateClientPromise) {
-    gateClientPromise = Innertube.create({ retrieve_player: false });
+    gateClientPromise = Innertube.create({ retrieve_player: true });
     gateClientPromise.catch(() => { gateClientPromise = null; });
   }
   return gateClientPromise;
@@ -645,22 +935,52 @@ function ensureGateClient() {
 // now(): badge sáº½ nháº£y lĂªn hĂ ng giá». NĂªn chá»‰ nháº­n khi phĂ¢n tĂ­ch ra má»™t má»‘c Ä‘áº§y
 // Ä‘á»§ vĂ  náº±m trong cá»­a sá»• há»£p lĂ½; ngoĂ i ra tráº£ 0 Ä‘á»ƒ caller tá»± quyáº¿t.
 function publishedAtMsFromPlayer(info) {
-  const mf = (info && info.microformat) || {};
-  const raw = mf.publish_date || mf.publishDate || mf.upload_date || mf.uploadDate ||
+  const mf = (info && info.microformat) || (info && info.page && info.page[0] && info.page[0].microformat) || {};
+  let raw = mf.publish_date || mf.publishDate || mf.upload_date || mf.uploadDate ||
     (info && info.basic_info && info.basic_info.start_timestamp) || null;
+
+  if (!raw && info && info.primary_info) {
+    const pubStr = info.primary_info.published?.toString();
+    const relStr = info.primary_info.relative_date?.toString();
+    if (pubStr && /\d{4}/.test(pubStr)) {
+      raw = pubStr;
+    } else if (relStr) {
+      const relMs = parseRelativeTime(relStr);
+      if (relMs > 0) return relMs;
+    }
+  }
+
+  if (!raw && info && info.page && Array.isArray(info.page)) {
+    for (const p of info.page) {
+      if (p && p.microformat && (p.microformat.publish_date || p.microformat.upload_date)) {
+        raw = p.microformat.publish_date || p.microformat.upload_date;
+        break;
+      }
+      if (p && p.playerMicroformatRenderer && (p.playerMicroformatRenderer.publishDate || p.playerMicroformatRenderer.uploadDate)) {
+        raw = p.playerMicroformatRenderer.publishDate || p.playerMicroformatRenderer.uploadDate;
+        break;
+      }
+    }
+  }
+
   if (!raw) return 0;
   let ms = 0;
   if (raw instanceof Date) ms = raw.getTime();
   else {
-    const s = String(raw);
-    // "2026-08-12" (chá»‰ ngĂ y) parse ra ná»­a Ä‘Ăªm UTC â€” khĂ´ng dĂ¹ng Ä‘Æ°á»£c.
-    if (!/\d{2}:\d{2}/.test(s)) return 0;
+    let s = String(raw).trim();
+    if (!/\d{2}:\d{2}/.test(s) && /^\d{4}-\d{2}-\d{2}$/.test(s)) {
+      s += 'T00:00:00Z';
+    }
     ms = Date.parse(s);
   }
-  if (!ms || isNaN(ms)) return 0;
-  const now = Date.now();
-  // QuĂ¡ 7 ngĂ y trÆ°á»›c hoáº·c á»Ÿ tÆ°Æ¡ng lai = khĂ´ng pháº£i thá»© ta Ä‘ang tĂ¬m.
-  if (ms < now - 7 * 86400000 || ms > now + 3600000) return 0;
+  if (!ms || isNaN(ms)) {
+    if (typeof raw === 'string') {
+      const relMs = parseRelativeTime(raw);
+      if (relMs > 0) return relMs;
+    }
+    return 0;
+  }
+  if (ms > Date.now() + 3600000) return 0;
   return ms;
 }
 
@@ -926,7 +1246,7 @@ function newDownloadCtx(reqId, videoId) {
     abort() {
       if (this.aborted) return;
       this.aborted = true;
-      for (const s of this.sockets) { try { s.destroy(new Error('aborted')); } catch (_) {} }
+      for (const s of this.sockets) { try { s.destroy(new Error('aborted')); } catch (_) { } }
       this.sockets.clear();
     },
     track(res) { this.sockets.add(res); res.once('close', () => this.sockets.delete(res)); return res; },
@@ -1040,8 +1360,8 @@ function logSliceTelemetry(tag, url, slices, extra) {
   const slowest = xfer.length ? Math.max(...xfer) : 0;
   const reused = slices.filter(s => s.reused).length;
   dlog(`[native-dl] slices ${tag} n=${slices.length} host=${hostOf(url)} hdr_ms p50=${pct(hdr, 0.5)} p95=${pct(hdr, 0.95)} ` +
-       `xfer KB/s p50=${pct(kbps, 0.5).toFixed(0)} min=${(kbps.length ? Math.min(...kbps) : 0).toFixed(0)} ` +
-       `slowest_ms=${slowest} median_ms=${med} tail=${(slowest / med).toFixed(1)} reused=${reused}${extra ? ' ' + extra : ''}`);
+    `xfer KB/s p50=${pct(kbps, 0.5).toFixed(0)} min=${(kbps.length ? Math.min(...kbps) : 0).toFixed(0)} ` +
+    `slowest_ms=${slowest} median_ms=${med} tail=${(slowest / med).toFixed(1)} reused=${reused}${extra ? ' ' + extra : ''}`);
 }
 
 // ctx (Pass 90): newDownloadCtx() â€” tiáº¿n Ä‘á»™/há»§y/telemetry. CĂ³ thá»ƒ null (test).
@@ -1127,11 +1447,11 @@ async function fetchUrlToFileParallel(url, range, outputPath, localAddress, ua, 
     }
     return written;
   } catch (e) {
-    for (const r of active) { try { r.destroy(); } catch (_) {} }
+    for (const r of active) { try { r.destroy(); } catch (_) { } }
     if (ctx && ctx.aborted) throw new AbortedError();
     throw e;
   } finally {
-    await fd.close().catch(() => {});
+    await fd.close().catch(() => { });
   }
 }
 
@@ -1197,8 +1517,8 @@ async function fetchUrlToFileParallelV2(url, range, outputPath, localAddress, ua
   const chunkBytes = (opts && opts.chunkKb > 0)
     ? Math.max(128 * 1024, opts.chunkKb * 1024)
     : (endWanted !== null
-        ? Math.max(MIN_SLICE_BYTES, Math.ceil((endWanted + 1) / N))
-        : V2_CHUNK_BYTES);
+      ? Math.max(MIN_SLICE_BYTES, Math.ceil((endWanted + 1) / N))
+      : V2_CHUNK_BYTES);
   // Pass 101: Ä‘ua byte-Ä‘áº§u 2 host (kill switch `nativeFetchHostRace` phĂ­a
   // Rust). Chá»‰ khi suy Ä‘Æ°á»£c host dá»± phĂ²ng vĂ  file â‰¤32MB (Shorts/360p â€” vĂ¹ng
   // mĂ  vĂ i KB lĂ£ng phĂ­ cá»§a bĂªn thua khĂ´ng Ä‘Ă¡ng ká»ƒ). Alt Ä‘i láº¡i Ä‘Ăºng Ä‘Æ°á»ng
@@ -1260,7 +1580,7 @@ async function fetchUrlToFileParallelV2(url, range, outputPath, localAddress, ua
       const now = Date.now();
       for (const c of chunks) {
         if (!c.done && !c.altTaken && c.inflight.size === 1 && c.received === 0
-            && now - [...c.inflight][0].t0 >= 100) {
+          && now - [...c.inflight][0].t0 >= 100) {
           c.altTaken = true;
           return { c, alt: true };
         }
@@ -1328,7 +1648,7 @@ async function fetchUrlToFileParallelV2(url, range, outputPath, localAddress, ua
       const timer = setInterval(() => {
         if (Date.now() - lastData > V2_STALL_MS && !stop.aborted) {
           stop.aborted = true;
-          try { res.destroy(new Error('stall')); } catch (_) {}
+          try { res.destroy(new Error('stall')); } catch (_) { }
         }
       }, 250);
       try {
@@ -1372,7 +1692,7 @@ async function fetchUrlToFileParallelV2(url, range, outputPath, localAddress, ua
 
   const workerLoop = async (w) => {
     let idleSpins = 0;
-    for (;;) {
+    for (; ;) {
       if (fatal || (ctx && ctx.aborted)) return;
       const entry = takeChunk();
       let c = entry ? entry.c : null;
@@ -1481,12 +1801,12 @@ async function fetchUrlToFileParallelV2(url, range, outputPath, localAddress, ua
     }
     return written;
   } catch (e) {
-    for (const r of active) { try { r.destroy(); } catch (_) {} }
+    for (const r of active) { try { r.destroy(); } catch (_) { } }
     if (ctx && ctx.aborted) throw new AbortedError();
     throw e;
   } finally {
-    try { agent.destroy(); } catch (_) {}
-    await fd.close().catch(() => {});
+    try { agent.destroy(); } catch (_) { }
+    await fd.close().catch(() => { });
   }
 }
 
@@ -1500,7 +1820,7 @@ async function fetchToFile(info, itag, range, outputPath) {
   let written = 0;
   const reader = stream.getReader();
   try {
-    for (;;) {
+    for (; ;) {
       const { done, value } = await reader.read();
       if (done) break;
       written += value.length;
@@ -1536,7 +1856,7 @@ function dropPreconn(videoId) {
   const p = preconnPools.get(videoId);
   if (!p) return;
   preconnPools.delete(videoId);
-  for (const s of p.sockets) { try { s.destroy(); } catch (_) {} }
+  for (const s of p.sockets) { try { s.destroy(); } catch (_) { } }
 }
 function preconnect(videoId, host, n, localAddress) {
   const tls = require('tls');
@@ -1547,7 +1867,7 @@ function preconnect(videoId, host, n, localAddress) {
     if (bindAllowed(localAddress)) opts.localAddress = localAddress;
     let s;
     try { s = tls.connect(opts); } catch (_) { continue; }
-    try { s.setNoDelay(true); } catch (_) {}
+    try { s.setNoDelay(true); } catch (_) { }
     const remove = () => { const i2 = pool.sockets.indexOf(s); if (i2 >= 0) pool.sockets.splice(i2, 1); };
     s.once('error', (e) => {
       if (opts.localAddress && /EADDRNOTAVAIL|EINVAL|bind|address not available/i.test(String((e && e.message) || e))) noteBindFailure(opts.localAddress, e);
@@ -1590,7 +1910,7 @@ function makePreconnAgent(videoId, host, n) {
   }
   const agent = new PreconnAgent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: Math.max(n, 24) });
   agent.hcPreconn = usable ? usable.sockets.length : 0;
-  agent.hcDestroyPool = () => { if (usable) for (const s of usable.sockets) { try { s.destroy(); } catch (_) {} } };
+  agent.hcDestroyPool = () => { if (usable) for (const s of usable.sockets) { try { s.destroy(); } catch (_) { } } };
   return agent;
 }
 function takeResolved(videoId, maxHeight) {
@@ -1630,7 +1950,7 @@ function readSmartSplitSettingsSnapshot() {
         defaultTrimLimit: Number(raw.defaultTrimLimit) || 10,
       };
     }
-  } catch (_) {}
+  } catch (_) { }
   return null;
 }
 
@@ -1796,10 +2116,10 @@ function reconcileWorkspacesWithSmartSplit() {
 
               if (tDur > 0) {
                 if (Math.abs((ws.durationSec || 0) - tDur) > 0.5 ||
-                    Math.abs((ws.trimEnd || 0) - tEnd) > 0.5 ||
-                    Math.abs((ws.trimStart || 0) - tStart) > 0.5 ||
-                    Math.abs((ws.sourceEndSec || 0) - tEnd) > 0.5 ||
-                    Math.abs((ws.sourceStartSec || 0) - tStart) > 0.5) {
+                  Math.abs((ws.trimEnd || 0) - tEnd) > 0.5 ||
+                  Math.abs((ws.trimStart || 0) - tStart) > 0.5 ||
+                  Math.abs((ws.sourceEndSec || 0) - tEnd) > 0.5 ||
+                  Math.abs((ws.sourceStartSec || 0) - tStart) > 0.5) {
                   ws.trimStart = tStart;
                   ws.trimEnd = tEnd;
                   ws.durationSec = tDur;
@@ -1815,10 +2135,10 @@ function reconcileWorkspacesWithSmartSplit() {
             fs.writeFileSync(wsFile, JSON.stringify(wsJson, null, 2), 'utf8');
             dlog(`[smart-split-reconciler] Successfully synced ${wsFile} to Smart Split Plan`);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 setInterval(reconcileWorkspacesWithSmartSplit, 2500);
@@ -1826,11 +2146,14 @@ setTimeout(reconcileWorkspacesWithSmartSplit, 500);
 
 async function resolveMediaNative(req) {
   const videoId = req.videoId;
+  if (isVideoQuarantined(videoId)) {
+    throw new Error(`[AgeGate] Video ${videoId} đã bị cách ly do vượt quá autoDownloadMaxAgeMinutes`);
+  }
   const maxHeight = req.maxHeight || 360;
   const settingsSnapshot = readSmartSplitSettingsSnapshot();
   const configuredPlan = getSmartSplitPlan(0, settingsSnapshot);
   const anonClient = await ensureGateClient();
-  const chain = ['ANDROID', 'IOS', null];
+  const chain = ['TV_SIMPLY', 'MWEB', 'ANDROID', 'IOS', null];
   const failures = [];
   for (const ytClient of chain) {
     const clientName = ytClient || 'WEB';
@@ -1842,7 +2165,19 @@ async function resolveMediaNative(req) {
     } catch (e) { failures.push(`${clientName}: getInfo threw ${(e && e.message) || e}`); continue; }
     const status = info.playability_status?.status || '';
     if (status !== 'OK') { failures.push(`${clientName}: not playable ${status}`); continue; }
-    if (info.basic_info?.is_live || info.basic_info?.is_upcoming) throw new Error('live/upcoming â€” native path only handles finished VODs');
+    if (info.basic_info?.is_live || info.basic_info?.is_upcoming) throw new Error('live/upcoming — native path only handles finished VODs');
+
+    // Pre-download AgeGate: Check exact publish timestamp before resolving format or spending sockets
+    const pubMs = publishedAtMsFromPlayer(info);
+    if (pubMs > 0) {
+      const maxAgeMin = getMaxAgeMinutes();
+      const ageMinutes = (Date.now() - pubMs) / (60 * 1000);
+      if (ageMinutes > maxAgeMin) {
+        const chId = info.basic_info?.channel_id || '';
+        markVideoTooOld(videoId, `Pre-download Gate: tuổi ${ageMinutes.toFixed(0)}m > max ${maxAgeMin}m (publishedAt=${new Date(pubMs).toISOString()})`, chId);
+        throw new Error(`[AgeGate] Video ${videoId} đã vượt quá tuổi quy định (${ageMinutes.toFixed(0)} phút > ${maxAgeMin} phút)`);
+      }
+    }
     const durationSec = info.basic_info?.duration || 0;
     const format = pickProgressiveFormat(info, maxHeight);
     if (!format) { failures.push(`${clientName}: no progressive format`); continue; }
@@ -1875,6 +2210,9 @@ async function resolveMediaNative(req) {
 
 async function downloadVideoNative(req, ctx) {
   const videoId = req.videoId;
+  if (isVideoQuarantined(videoId)) {
+    throw new Error(`[AgeGate] Video ${videoId} đã bị cách ly do vượt quá autoDownloadMaxAgeMinutes`);
+  }
   const outputPath = req.outputPath;
   const settingsSnapshot = readSmartSplitSettingsSnapshot();
   let splitPlan = getSmartSplitPlan(0, settingsSnapshot);
@@ -1885,7 +2223,7 @@ async function downloadVideoNative(req, ctx) {
   if (!isPartRequest && req.useResolved !== false) {
     const inflight = resolveInflight.get(videoId);
     if (inflight) {
-      await Promise.race([inflight.catch(() => {}), new Promise(r => setTimeout(r, 3000))]);
+      await Promise.race([inflight.catch(() => { }), new Promise(r => setTimeout(r, 3000))]);
       if (ctx && ctx.aborted) throw new AbortedError();
     }
     cached = takeResolved(videoId, maxHeight);
@@ -1911,7 +2249,7 @@ async function downloadVideoNative(req, ctx) {
             candidates.push(path.join(dir, f));
           }
         }
-      } catch (_) {}
+      } catch (_) { }
       for (const c of candidates) {
         if (fs.existsSync(c) && fs.statSync(c).size > 65536) {
           masterPath = c;
@@ -1935,7 +2273,7 @@ async function downloadVideoNative(req, ctx) {
         try {
           masterMeta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
           if (masterMeta.actualDurationSec) masterDur = masterMeta.actualDurationSec;
-        } catch (_) {}
+        } catch (_) { }
       }
       if (!masterDur) {
         try {
@@ -1947,7 +2285,7 @@ async function downloadVideoNative(req, ctx) {
               masterDur = w.originalDurationSec || w.durationSec;
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       let effectivePlan = (masterMeta && masterMeta.splitPlan && masterMeta.splitPlan.enabled)
@@ -1988,11 +2326,12 @@ async function downloadVideoNative(req, ctx) {
       durSec = Math.max(0, Math.min(durSec, totalSec - startSec));
       if (durSec <= 0) throw new Error(`Part ${partNum} has no source duration in saved plan`);
       dlog(`[smart-split] Local slice for Part ${partNum} [${startSec}s..${startSec + durSec}s] (${durSec}s) from master to ${outputPath}`);
-      let ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg_real.exe');
-      if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg.exe');
+      let ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg_real.exe');
+      if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg_real.exe');
       if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg.exe');
+      if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg.exe');
       if (!fs.existsSync(ffmpegExe)) ffmpegExe = 'D:\\HyperClip\\HyperClip-TestCustomer-20260616-224538\\app\\_internal\\resources\\ffmpeg\\bin\\ffmpeg_real.exe';
-      try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
+      try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) { }
       await runFileAsync(ffmpegExe, [
         '-y', '-ss', String(startSec), '-i', masterPath, '-t', String(durSec), '-c', 'copy', outputPath
       ]);
@@ -2043,7 +2382,7 @@ async function downloadVideoNative(req, ctx) {
   // is only created if the chain actually reaches WEB. Anonymous means
   // operator-private videos die here, but the probe-gate already keeps
   // those out of the pipeline.
-  const chain = ['ANDROID', 'IOS', null]; // null = cookie session (WEB)
+  const chain = ['TV_SIMPLY', 'MWEB', 'ANDROID', 'IOS', null]; // null = cookie session (WEB)
   const anonClient = await ensureGateClient();
   const sourceIp = req.sourceIp || null; // bypass VPN: bind the physical NIC
   // Sá»‘ káº¿t ná»‘i song song: Rust truyá»n theo cáº¥u hĂ¬nh pháº§n cá»©ng (dĂ¹ng chung vá»›i
@@ -2073,38 +2412,39 @@ async function downloadVideoNative(req, ctx) {
           ? await fetchUrlToFileParallelV2(cached.directUrl, cached.range, fetchTarget, sourceIp, cached.ua, ctx, { chunkKb: Number(req.chunkKb) || 0, agent, hostRace: req.hostRace !== false })
           : await fetchUrlToFileParallel(cached.directUrl, cached.range, fetchTarget, sourceIp, cached.ua, ctx, agent);
       } finally {
-        try { agent.hcDestroyPool(); agent.destroy(); } catch (_) {}
+        try { agent.hcDestroyPool(); agent.destroy(); } catch (_) { }
       }
       abortedCheck();
       if (written < 65536) throw new Error(`suspiciously small download (${written} bytes)`);
-        if (isSmartSplit && masterPath && require('fs').existsSync(masterPath)) {
-          try {
-            const fs = require('fs');
-            const path = require('path');
-            let ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg_real.exe');
-            if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg.exe');
-            if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg.exe');
-            if (!fs.existsSync(ffmpegExe)) ffmpegExe = 'D:\\HyperClip\\HyperClip-TestCustomer-20260616-224538\\app\\_internal\\resources\\ffmpeg\\bin\\ffmpeg_real.exe';
-            const sourceDurationSec = Number(cached.durationSec) || 0;
-            const savedPlan = cached.splitPlan || getSmartSplitPlan(sourceDurationSec, planToUse.settingsSnapshot) || planToUse;
-            saveSplitPlanMetadata(masterPath, videoId, savedPlan, sourceDurationSec);
-            dlog(`[smart-split] Slicing Part 1 (0 -> ${savedPlan.p1Sec}s) from master to ${outputPath}`);
-            try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
-            await runFileAsync(ffmpegExe, [
-              '-y', '-ss', '0', '-i', masterPath, '-t', String(savedPlan.p1Sec), '-c', 'copy', outputPath
-            ]);
-            if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size <= 1000) {
-              const splitError = new Error('Part 1 slice produced no valid output');
-              splitError.splitFailure = true;
-              throw splitError;
-            }
-            written = fs.statSync(outputPath).size;
-          } catch (e) {
-            dlog(`[smart-split] Slicing Part 1 failed: ${(e && e.message) || e}`);
-            e.splitFailure = true;
-            throw e;
+      if (isSmartSplit && masterPath && require('fs').existsSync(masterPath)) {
+        try {
+          const fs = require('fs');
+          const path = require('path');
+          let ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg_real.exe');
+          if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg_real.exe');
+          if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg.exe');
+          if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg.exe');
+          if (!fs.existsSync(ffmpegExe)) ffmpegExe = 'D:\\HyperClip\\HyperClip-TestCustomer-20260616-224538\\app\\_internal\\resources\\ffmpeg\\bin\\ffmpeg_real.exe';
+          const sourceDurationSec = Number(cached.durationSec) || 0;
+          const savedPlan = cached.splitPlan || getSmartSplitPlan(sourceDurationSec, planToUse.settingsSnapshot) || planToUse;
+          saveSplitPlanMetadata(masterPath, videoId, savedPlan, sourceDurationSec);
+          dlog(`[smart-split] Slicing Part 1 (0 -> ${savedPlan.p1Sec}s) from master to ${outputPath}`);
+          try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) { }
+          await runFileAsync(ffmpegExe, [
+            '-y', '-ss', '0', '-i', masterPath, '-t', String(savedPlan.p1Sec), '-c', 'copy', outputPath
+          ]);
+          if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size <= 1000) {
+            const splitError = new Error('Part 1 slice produced no valid output');
+            splitError.splitFailure = true;
+            throw splitError;
           }
+          written = fs.statSync(outputPath).size;
+        } catch (e) {
+          dlog(`[smart-split] Slicing Part 1 failed: ${(e && e.message) || e}`);
+          e.splitFailure = true;
+          throw e;
         }
+      }
 
       dlog(`[native-dl] ${videoId} itag=${cached.format.itag} client=${cached.clientName}/direct/resolved${sourceIp ? '/bind:' + sourceIp : ''}${useV2 ? '/v2' : ''} ${written} bytes in ${((Date.now() - t0) / 1000).toFixed(1)}s${cached.range ? ' (ranged)' : ''} preconn_hit=${agent.hcHits}/${agent.hcHits + agent.hcMiss}`);
       return {
@@ -2124,7 +2464,11 @@ async function downloadVideoNative(req, ctx) {
       const extra = (e && e.httpStatus)
         ? ` (redirects=${e.hcRedirects ?? '?'}, host_cuá»‘i=${e.hcHost || '?'}, host_pool=${cached.host})`
         : '';
-      dlog(`[native-dl] ${videoId} URL resolve sá»›m lá»—i (${(e && e.message) || e})${extra} â€” cháº¡y láº¡i chain Ä‘áº§y Ä‘á»§`);
+      dlog(`[native-dl] ${videoId} URL resolve sớm lỗi (${(e && e.message) || e})${extra} — chạy lại chain đầy đủ`);
+      try {
+        if (fetchTarget && fs.existsSync(fetchTarget)) fs.unlinkSync(fetchTarget);
+        if (isSmartSplit && masterPath && fs.existsSync(masterPath + '.meta.json')) fs.unlinkSync(masterPath + '.meta.json');
+      } catch (_) { }
       dropPreconn(videoId);
     }
   } else {
@@ -2172,6 +2516,17 @@ async function downloadVideoNative(req, ctx) {
       // Live/upcoming is a property of the video, not the client â€” stop here.
       if (info.basic_info?.is_live || info.basic_info?.is_upcoming) {
         throw new Error('live/upcoming â€” native path only handles finished VODs');
+      }
+      // Pre-download AgeGate: Check exact publish timestamp before downloading bytes
+      const pubMs = publishedAtMsFromPlayer(info);
+      if (pubMs > 0) {
+        const maxAgeMin = getMaxAgeMinutes();
+        const ageMinutes = (Date.now() - pubMs) / (60 * 1000);
+        if (ageMinutes > maxAgeMin) {
+          const chId = info.basic_info?.channel_id || '';
+          markVideoTooOld(videoId, `Pre-download Gate (native-dl): age ${ageMinutes.toFixed(0)}m > max ${maxAgeMin}m (publishedAt=${new Date(pubMs).toISOString()})`, chId);
+          throw new Error(`[AgeGate] Video ${videoId} exceeds autoDownloadMaxAgeMinutes (${ageMinutes.toFixed(0)}m > ${maxAgeMin}m)`);
+        }
       }
       const durationSec = info.basic_info?.duration || 0;
       if (isSmartSplit) {
@@ -2230,8 +2585,8 @@ async function downloadVideoNative(req, ctx) {
       // request possible.
       const doFetch = (r) => directUrl
         ? (useV2
-            ? fetchUrlToFileParallelV2(directUrl, r, fetchTarget, sourceIp, ua, ctx, { chunkKb: Number(req.chunkKb) || 0, hostRace: req.hostRace !== false })
-            : fetchUrlToFileParallel(directUrl, r, fetchTarget, sourceIp, ua, ctx))
+          ? fetchUrlToFileParallelV2(directUrl, r, fetchTarget, sourceIp, ua, ctx, { chunkKb: Number(req.chunkKb) || 0, hostRace: req.hostRace !== false })
+          : fetchUrlToFileParallel(directUrl, r, fetchTarget, sourceIp, ua, ctx))
         : fetchToFile(info, format.itag, r, fetchTarget);
       const doFetchFull = () => directUrl
         ? fetchUrlToFile(directUrl, null, fetchTarget, sourceIp, ua)
@@ -2273,13 +2628,14 @@ async function downloadVideoNative(req, ctx) {
           try {
             const fs = require('fs');
             const path = require('path');
-            let ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg_real.exe');
-            if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg.exe');
+            let ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg_real.exe');
+            if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg_real.exe');
             if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'ffmpeg', 'bin', 'ffmpeg.exe');
+            if (!fs.existsSync(ffmpegExe)) ffmpegExe = path.resolve(__dirname, 'resources', 'ffmpeg', 'bin', 'ffmpeg.exe');
             if (!fs.existsSync(ffmpegExe)) ffmpegExe = 'D:\\HyperClip\\HyperClip-TestCustomer-20260616-224538\\app\\_internal\\resources\\ffmpeg\\bin\\ffmpeg_real.exe';
             saveSplitPlanMetadata(masterPath, videoId, planToUse, durationSec);
             dlog(`[smart-split] Slicing Part 1 (0 -> ${planToUse.p1Sec}s) from master to ${outputPath}`);
-            try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
+            try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) { }
             await runFileAsync(ffmpegExe, [
               '-y', '-ss', '0', '-i', masterPath, '-t', String(planToUse.p1Sec), '-c', 'copy', outputPath
             ]);
@@ -2318,6 +2674,10 @@ async function downloadVideoNative(req, ctx) {
         }
         if (e && e.splitFailure) throw e;
         dlog(`[native-dl] ${videoId} fetch failed on ${clientName}: ${(e && e.message) || e}`);
+        try {
+          if (fetchTarget && fs.existsSync(fetchTarget)) fs.unlinkSync(fetchTarget);
+          if (isSmartSplit && masterPath && fs.existsSync(masterPath + '.meta.json')) fs.unlinkSync(masterPath + '.meta.json');
+        } catch (_) { }
         failures.push(`${clientName}: fetch ${(e && e.message) || e}`);
         lastErr = e;
       }
@@ -2380,6 +2740,43 @@ async function strategyChannelVideos(client, channelId) {
   }
 }
 
+function filterAgeGate(videoList, channelId) {
+  if (!Array.isArray(videoList)) return [];
+  const maxAgeMin = getMaxAgeMinutes();
+  const out = [];
+  for (const v of videoList) {
+    if (!v || !v.videoId) continue;
+    if (isVideoQuarantined(v.videoId)) continue;
+
+    // 1. Text checks (publishedText, scheduleText, title)
+    const textToCheck = v.publishedText || v.scheduleText || '';
+    if (textToCheck && isLabelExceedingMaxAge(textToCheck, maxAgeMin)) {
+      markVideoTooOld(v.videoId, 'label "' + textToCheck + '" exceeds maxAge ' + maxAgeMin + 'm', channelId);
+      continue;
+    }
+
+    // 2. Upcoming livestream / premiere check
+    if (v.upcoming) {
+      out.push(v);
+      continue;
+    }
+
+    // 3. Fallback timestamp checks (only quarantine when we have a positive timestamp > 1 exceeding maxAgeMin;
+    //    do NOT quarantine when publishedAt <= 1 because browse/playlist cards often omit relative time —
+    //    the /player Pre-download AgeGate in resolveMediaNative/downloadVideoNative verifies exact publish_date).
+    if (v.publishedAt && v.publishedAt > 1) {
+      const ageMinutes = (Date.now() - v.publishedAt) / (60 * 1000);
+      if (ageMinutes > maxAgeMin) {
+        markVideoTooOld(v.videoId, 'age ' + ageMinutes.toFixed(0) + 'm > max ' + maxAgeMin + 'm', channelId);
+        continue;
+      }
+    }
+
+    out.push(v);
+  }
+  return out;
+}
+
 async function getLatestVideo(channelId, cookieStr, fastProbe, probeCookie) {
   try {
     const client = await ensureClient(cookieStr);
@@ -2391,7 +2788,7 @@ async function getLatestVideo(channelId, cookieStr, fastProbe, probeCookie) {
     // Pass 148: Æ¯u tiĂªn sá»‘ 1 â€” Tab Videos cá»§a kĂªnh pháº£n xáº¡ ngay tá»©c thĂ¬ 250-400ms
     const browseVideos = await strategyChannelVideos(client, resolvedId);
     if (browseVideos.length > 0) {
-      return { ok: true, videos: browseVideos };
+      return { ok: true, videos: filterAgeGate(browseVideos, resolvedId) };
     }
 
     const playlistId = resolvedId.replace(/^UC/, 'UU');
@@ -2416,7 +2813,7 @@ async function getLatestVideo(channelId, cookieStr, fastProbe, probeCookie) {
       // Verify SONG SONG: vĂ²ng await tuáº§n tá»± tá»«ng candidate biáº¿n 7 video
       // private "cháº¿t" thĂ nh hĂ ng chá»¥c giĂ¢y cho Má»˜T call getLatestVideo vĂ 
       // kĂ©o sáº­p cadence poll toĂ n cá»¥c (2s â†’ 98s, log khĂ¡ch 2026-07-17 16-19).
-      const candidates = htmlVideos.filter(hv => !known.has(hv.videoId));
+      const candidates = htmlVideos.filter(hv => !known.has(hv.videoId) && !isVideoQuarantined(hv.videoId));
       const verdicts = await Promise.all(candidates.map(hv => verifyHtmlFreshPlayable(hv.videoId)));
       const fresh = [];
       candidates.forEach((hv, i) => {
@@ -2440,10 +2837,10 @@ async function getLatestVideo(channelId, cookieStr, fastProbe, probeCookie) {
         fresh.push(hv);
       });
       if (fresh.length > 0) {
-        return { ok: true, videos: [...fresh, ...videos] };
+        return { ok: true, videos: filterAgeGate([...fresh, ...videos], resolvedId) };
       }
     }
-    return { ok: true, videos: videos };
+    return { ok: true, videos: filterAgeGate(videos, resolvedId) };
   } catch (e) {
     return { ok: false, error: e.message || String(e) };
   }
@@ -2482,7 +2879,7 @@ function runDaemon(initialCookie) {
   // (mobile-client getBasicInfo) and probe-gates both run through it, and a
   // download daemon is often spawned right when a fresh video needs fetching
   // â€” this shaves the ~1s Innertube.create off the first download.
-  ensureGateClient().catch(() => {});
+  ensureGateClient().catch(() => { });
 
   process.stdin.setEncoding('utf8');
   let buffer = '';
@@ -2519,6 +2916,13 @@ function runDaemon(initialCookie) {
         // tá»‘n quota Data API, khĂ´ng cáº§n Chrome.
         if (req.cmd === 'flipProbe') {
           const videoId = req.videoId;
+          if (isVideoQuarantined(videoId)) {
+            writeResponse({
+              id: req.id || 0, ok: true, cmd: 'flipProbe',
+              result: { flipPublicMs: 0, flipErrMs: 0, reason: 'quarantined_too_old', samples: [] },
+            });
+            continue;
+          }
           const intervalMs = Math.max(250, req.intervalMs || 400);
           const maxMs = Math.min(30000, req.maxMs || 20000);
           const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2569,7 +2973,7 @@ function runDaemon(initialCookie) {
                 const data = (resp && resp.data) || resp || {};
                 const prim = findKey(data, 'videoPrimaryInfoRenderer', 0);
                 label = textOf(prim && prim.relativeDateText) ||
-                        textOf(prim && prim.dateText) || '';
+                  textOf(prim && prim.dateText) || '';
                 tMid = Math.round((t0 + t1) / 2);
                 rtt = t1 - t0;
               } catch (e) {
@@ -2579,8 +2983,13 @@ function runDaemon(initialCookie) {
               }
               const L = relSecs(label);
               samples.push({ t: tMid, rtt, label, L });
+              if (isLabelExceedingMaxAge(label)) {
+                reason = 'too_old';
+                markVideoTooOld(videoId, label, req.channelId);
+                break;
+              }
               if (L === null && samples.length === 1) {
-                // NhĂ£n Ä‘áº§u Ä‘Ă£ khĂ´ng pháº£i Ä‘Æ¡n vá»‹ giĂ¢y â€” video quĂ¡ cÅ© cho flip.
+                // Nhãn đầu đã không phải đơn vị giây — video quá cũ cho flip.
                 reason = 'label_not_seconds';
                 break;
               }
@@ -2628,7 +3037,9 @@ function runDaemon(initialCookie) {
               const toMs = (v) => {
                 if (!v) return 0;
                 if (v instanceof Date) { const t = v.getTime(); return isNaN(t) ? 0 : t; }
-                const t = Date.parse(String(v));
+                let s = String(v).trim();
+                if (!/\\d{2}:\\d{2}/.test(s) && /^\\d{4}-\\d{2}-\\d{2}$/.test(s)) s += 'T00:00:00Z';
+                const t = Date.parse(s);
                 return isNaN(t) ? 0 : t;
               };
               const mf = info.microformat || {};
@@ -2663,6 +3074,11 @@ function runDaemon(initialCookie) {
         // (fire-and-forget qua kĂªnh Ä‘iá»u khiá»ƒn). Káº¿t quáº£ náº±m trong cache 5 phĂºt
         // + N socket TLS má»Ÿ sáºµn 25 s; `downloadVideo` tá»›i sau sáº½ dĂ¹ng.
         if (req.cmd === 'resolveMedia') {
+          if (isVideoQuarantined(req.videoId)) {
+            dlog(`[AgeGate] Blocked resolveMedia for quarantined video ${req.videoId}`);
+            writeResponse({ id: req.id || 0, ok: false, cmd: 'resolveMedia', error: `[AgeGate] Video ${req.videoId} quá cũ theo autoDownloadMaxAgeMinutes` });
+            continue;
+          }
           const splitPlan = getSmartSplitPlan();
           if (splitPlan && splitPlan.totalTrimSec) { req.limitSec = splitPlan.totalTrimSec; }
           const tR = Date.now();
@@ -2684,6 +3100,11 @@ function runDaemon(initialCookie) {
         }
 
         if (req.cmd === 'downloadVideo') {
+          if (isVideoQuarantined(req.videoId)) {
+            dlog(`[AgeGate] Blocked downloadVideo for quarantined video ${req.videoId}`);
+            writeResponse({ id: req.id || 0, ok: false, cmd: 'downloadVideo', aborted: true, error: `[AgeGate] Video ${req.videoId} quá cũ theo autoDownloadMaxAgeMinutes` });
+            continue;
+          }
           const splitPlan = getSmartSplitPlan();
           if (splitPlan && splitPlan.totalTrimSec) { req.limitSec = splitPlan.totalTrimSec; }
           // Pass 90: ctx = tiáº¿n Ä‘á»™ (`progress` lines cĂ¹ng id) + há»§y Ä‘Æ°á»£c
@@ -2696,7 +3117,7 @@ function runDaemon(initialCookie) {
             dropDownloadCtx(dctx);
             // Bá»‹ há»§y: xoĂ¡ file dá»Ÿ Ä‘á»ƒ Rust khĂ´ng nháº·t nháº§m; Rust Ä‘Ă£ Ä‘i tiáº¿p,
             // dĂ²ng tráº£ lá»i nĂ y chá»‰ Ä‘á»ƒ Ä‘Ă³ng vĂ²ng Ä‘á»i id.
-            if (e && e.aborted) { try { require('fs').unlinkSync(req.outputPath); } catch (_) {} }
+            if (e && e.aborted) { try { require('fs').unlinkSync(req.outputPath); } catch (_) { } }
             writeResponse({ id: req.id || 0, ok: false, cmd: 'downloadVideo', aborted: !!(e && e.aborted), error: (e && e.message) || String(e) });
           });
           continue;
@@ -2769,7 +3190,7 @@ function runDaemon(initialCookie) {
               }
               writeResponse({
                 id: req.id || 0, ok: true, cmd: 'getSubscriptionsFeed',
-                videos: out.slice(0, limit), elapsedMs: Date.now() - t0,
+                videos: filterAgeGate(out, '').slice(0, limit), elapsedMs: Date.now() - t0,
               });
             } catch (e) {
               writeResponse({ id: req.id || 0, ok: false, cmd: 'getSubscriptionsFeed', error: (e && e.message) || String(e) });
